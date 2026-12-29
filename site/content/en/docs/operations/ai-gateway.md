@@ -39,21 +39,43 @@ Azure Workload Identity and does not require Entra Agent Identity preview.
 
 The chart adds the Workload Identity Pod label, annotates its ServiceAccount,
 and enables LiteLLM Azure AD token refresh. Omit `api_key` for the supported
-Azure provider models. A provider credential Secret is unnecessary when no
-configured model uses API keys; Gateway master, salt, console and database
-credentials are still required. Mixed configurations can retain an existing
-provider Secret for models that use keys. The deployment preflight rejects
-`AZURE_AI_API_KEY` in that Secret when any `azure_ai/` route omits its key, and
-rejects `AZURE_API_KEY` or `AZURE_OPENAI_API_KEY` when any `azure/` route omits
-its key. LiteLLM can otherwise inherit those variables for a different resource.
-Use distinct names such as `CHAT_RESOURCE_KEY` and set the keyed route's
-`api_key: os.environ/CHAT_RESOURCE_KEY`. All-keyed configurations can keep the
-default variable names. Offline deployment plans cannot check existing Secret
-keys; this check runs against the selected cluster before deployment writes.
+Azure provider models. A provider credential Secret is unnecessary when all
+configured models use Workload Identity; AI Gateway master, salt, console and
+database credentials are still required. Mixed configurations can retain an
+existing provider Secret for models with explicit credentials.
+
+When a configured `azure_ai/` or `azure/` route relies on Workload Identity, deployment
+preflight and standalone Helm installs and upgrades reject these provider
+Secret key names. LiteLLM or Azure Identity can otherwise select credentials
+or a token audience intended for another model.
+
+| Authentication input | Conflicting Secret keys |
+| --- | --- |
+| API key for an `azure_ai/` identity route | `AZURE_AI_API_KEY` |
+| API key for an `azure/` identity route | `AZURE_API_KEY`, `AZURE_OPENAI_API_KEY` |
+| Service principal, token, or password | `AZURE_CLIENT_SECRET`, `AZURE_AD_TOKEN`, `AZURE_USERNAME`, `AZURE_PASSWORD` |
+| Certificate | `AZURE_CLIENT_CERTIFICATE_PATH`, `AZURE_CLIENT_CERTIFICATE_PASSWORD`, `AZURE_CLIENT_SEND_CERTIFICATE_CHAIN`, `AZURE_CERTIFICATE_PATH`, `AZURE_CERTIFICATE_PASSWORD` |
+| Credential selection and token audience | `AZURE_CREDENTIAL`, `AZURE_TOKEN_CREDENTIALS`, `AZURE_SCOPE` |
+
+Use distinct names such as `CHAT_RESOURCE_KEY` with
+`api_key: os.environ/CHAT_RESOURCE_KEY`, or `MODEL_CLIENT_SECRET` with
+`client_secret: os.environ/MODEL_CLIENT_SECRET` and the model's explicit
+`tenant_id` and `client_id`. Existing model parameters and environment-variable
+references remain unchanged. An API key, token, complete service principal,
+or complete username/password configuration is explicit
+authentication. If every Azure route has explicit authentication, this guard
+does not restrict the Secret's default variable names.
+
+For these identity routes, Helm checks inline values during rendering. For an existing Secret, Helm reads
+its key names from the selected cluster before installing or upgrading; create
+the Secret first and allow Helm to read it. Missing or unreadable Secrets fail
+the connected check. Offline deployment plans and client-only `helm template`
+runs cannot inspect external Secrets. Recheck the binding before a rollout if
+the Secret changes after validation.
 
 Changing the provider client ID or the ServiceAccount's
-`azure.workload.identity/tenant-id` annotation rolls the AI Gateway Pods so the
-Workload Identity webhook injects the new values. Removing the tenant annotation
+`azure.workload.identity/tenant-id` annotation in chart values rolls the AI Gateway
+Pods so the Workload Identity webhook injects the new values. Removing the tenant annotation
 also rolls the Pods to restore the webhook's default tenant.
 
 When ADX content logging also uses Workload Identity, both configurations must

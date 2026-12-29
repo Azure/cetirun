@@ -499,6 +499,8 @@ class DeploymentInputTests(DeploymentFixture, unittest.TestCase):
     def test_keyless_azure_routes_reject_ambient_keys_before_writes(self):
         for index, provider, variable in ((0, "azure_ai", "AZURE_AI_API_KEY"),
                                           (2, "azure_ai", "AZURE_AI_API_KEY"),
+                                          (2, "azure_ai", "AZURE_CLIENT_SECRET"),
+                                          (0, "azure", "AZURE_CLIENT_SECRET"),
                                           (0, "azure", "AZURE_API_KEY"), (0, "azure", "AZURE_OPENAI_API_KEY")):
             for explicit_reference in (False, True):
                 with self.subTest(index=index, provider=provider, variable=variable, explicit_reference=explicit_reference):

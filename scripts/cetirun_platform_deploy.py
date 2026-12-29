@@ -2801,7 +2801,7 @@ class Deployment:
             self.check_provider_identity_binding(current, gateway_doc, namespace)
 
     def check_provider_identity_credentials(self):
-        """Reject ambient API keys that override a keyless Azure route's identity."""
+        """Reject ambient credentials that override a route using Workload Identity."""
         gateway = self.values["platform"]["cetirun-ai-gateway"]
         if not gateway.get("enabled", True) or not gateway.get("providerIdentity", {}).get("enabled"):
             return
@@ -2811,9 +2811,27 @@ class Deployment:
         ambient_keys = set()
         for model in gateway["models"]:
             params = model.get("litellm_params", {})
-            if params.get("api_key"):
+            # Complete per-model authentication does not depend on Workload
+            # Identity. Keep these references unchanged, including DB models.
+            # A YAML azure_ad_token_provider string is not a callable and does
+            # not disable LiteLLM's ambient credential fallback.
+            credential_groups = (("api_key",), ("azure_ad_token",),
+                                 ("tenant_id", "client_id", "client_secret"),
+                                 ("client_id", "azure_username", "azure_password"))
+            if any(all(isinstance(params.get(key), str) and params[key] for key in group)
+                   for group in credential_groups):
                 continue
             provider = str(params.get("model", "")).partition("/")[0]
+            if provider not in ("azure_ai", "azure"):
+                continue
+            # LiteLLM and DefaultAzureCredential consult these before the
+            # webhook's federated token. Scope and credential selectors can
+            # also redirect authentication without supplying a key themselves.
+            ambient_keys.update(("AZURE_CLIENT_SECRET", "AZURE_AD_TOKEN", "AZURE_USERNAME", "AZURE_PASSWORD",
+                                 "AZURE_CLIENT_CERTIFICATE_PATH", "AZURE_CLIENT_CERTIFICATE_PASSWORD",
+                                 "AZURE_CLIENT_SEND_CERTIFICATE_CHAIN", "AZURE_CERTIFICATE_PATH",
+                                 "AZURE_CERTIFICATE_PASSWORD", "AZURE_CREDENTIAL", "AZURE_TOKEN_CREDENTIALS",
+                                 "AZURE_SCOPE"))
             if provider == "azure_ai":
                 ambient_keys.add("AZURE_AI_API_KEY")
             elif provider == "azure":
@@ -2827,7 +2845,7 @@ class Deployment:
         if conflicts:
             raise ValueError("Keyless Azure routes using providerIdentity conflict with provider Secret keys: "
                              + ", ".join(sorted(conflicts))
-                             + "; rename these keys and use explicit os.environ references for keyed routes")
+                             + "; use distinct Secret keys and explicit per-model os.environ references for other credentials")
 
     def check_provider_identity_binding(self, current, rendered, namespace):
         def service_account(deployment):
