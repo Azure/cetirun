@@ -10,8 +10,8 @@ keywords:
   - websocket
 name: cetirun
 type: application
-version: 0.2.4
-appVersion: "0.2.4"
+version: 0.3.0
+appVersion: "0.3.0"
 maintainers: []
 annotations:
   cetirun.microsoft.com/custom-copilot: v1
