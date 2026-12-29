@@ -229,6 +229,13 @@ kubectl apply -f "$WORK/observability-alert-rule.yaml"
 The rule checks Cilium, unavailable workloads, node conditions and the number of ready AKS gateways.
 Confirm actual membership in `GatewayPool.status`.
 
+With its default settings, `kubelet` on a Flex host evicts Pods when less than 15% of the image file system is free.
+The default `fullNodeFileSystems` rule sends its alert at the same level.
+To get the alert earlier, set `platform.values.cetirun-observability.alerter.rules.fullNodeFileSystems.usedShare` to `0.8`.
+
+The NFS CSI driver caches volume statistics for 10 minutes.
+Thus, a `fullVolumes` alert for a Flex claim can come more than 10 minutes after the volume becomes full.
+
 ## Diagnose connection and storage failures
 
 | Symptom | Check first |
@@ -238,10 +245,11 @@ Confirm actual membership in `GatewayPool.status`.
 | An Unbounded-Net replica stays `Pending` | Keep two untainted, trusted AKS nodes outside `extgw1`. |
 | Pod probes fail or a node drain stalls | [Check reserved host addresses](#check-reserved-host-addresses) on the old and new nodes, including the system pool. |
 | Pods on one site lose connectivity | Restore `node.manageSameSitePodRoutes: true` in `unbounded-net-config`. Restart `unbounded-net-node`. |
-| Traffic stops between sites | Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
+| Traffic stops between sites | Nodes and Agents can stay `Ready`, because `kubelet` does not use the tunnel. Check WireGuard in both directions and `unbounded_encap` on `unbounded0`. For large transfers, check ICMP and the path MTU. |
 | Existing HOME works but new claims fail | Check the controller route through both pools and the translated LAN address. See [NFS routes](#nfs-routes). |
 | HOME mounts fail or startup stalls | Check worker IPs, `share`, ownership and synchronous disk latency. Keep `sync`. Check [disk capacity and concurrent starts](aks-flex.md#5-configure-home-on-nfs). |
 | A HOME PV stays `Released` after PVC deletion | [Verify NFS HOME reclamation](#verify-nfs-home-reclamation). |
+| An Agent Pod on a stopped host stays in deletion | [Move the Agents of a stopped host](#move-the-agents-of-a-stopped-host). |
 | Missing metrics | Check TCP 9090 to the ingestor. Check TCP 10250 to the local kubelet at `status.hostIP` for `/metrics`, `/metrics/cadvisor` and `/metrics/resource`. |
 | The Portal rejects a Team with `invalid_team_binding` | If any allowed Sandbox shows **No Team skills**, clear `spec.skills` and remove `spec.skillStorage` from the Team. For Team skills, use a separate Team with only compatible Sandboxes, such as AKS Kata Sandboxes. |
 | `proxy_attribution_required` | Check `externalTrafficPolicy: Local` and the registered proxy ranges. |
@@ -258,6 +266,30 @@ much slower to reclaim than a small test volume.
 2. Identify the export and subdirectory from `spec.csi.volumeHandle`. Check that PV's events and the controller logs for `DeleteVolume` retries or errors.
 3. Verify that the PV is gone and the NFS server removed the directory without archiving it.
    Export-wide inode counts alone cannot confirm removal of a specific HOME.
+
+### Move the Agents of a stopped host
+
+If a Flex host stops without a drain, its Agent Pods can remain in deletion.
+In the host loss test, this happened after about six minutes.
+While the old Pod holds its `ReadWriteOncePod` claim, a replacement cannot mount HOME.
+
+> **Warning:** If the host still runs, two Pods can write to the same HOME. Make sure that the host is off and stays off.
+
+1. Confirm that the VM or physical host is powered off and cannot restart during recovery.
+   If you cannot confirm this, stop. A network timeout or `NotReady` status alone is insufficient.
+2. Check that a different host in the pool is `Ready` and has sufficient CPU and memory.
+3. Set the taint that releases the Pods. Use the Node name of the stopped host for `WORKER`.
+
+   ```bash
+   kubectl taint node "$WORKER" node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+   ```
+
+4. Check that each Agent is `Ready` on the other host. This can take about two minutes.
+5. Start the host. After its Node is `Ready`, remove the taint:
+
+   ```bash
+   kubectl taint node "$WORKER" node.kubernetes.io/out-of-service-
+   ```
 
 ### Recover the ADX deployment
 
@@ -376,10 +408,12 @@ The local draft keeps `registration.Available: false` and `platform.adapter.qual
 
 1. Keep `platform.json` v1 and the existing Sandboxes during [the platform upgrade](upgrade.md).
 2. Wait for all Operator, admission and Portal replicas to accept v2.
+   Earlier versions reject v2 and stop all Sandbox Agents until you restore v1.
 3. Test the existing Teams and Agents with v1.
 4. Preserve `registrations`, `platforms`, `runtimeClasses` and `storageClasses` when you add `pools` to v2.
 5. Check live UIDs and update changed revisions. With configuration coordination, suspend affected Agents first.
 6. Update the [platform ConfigMap](policy-teams.md#the-platform-registration) before you use `Sandbox.spec.pool`.
+   Each change restarts all Sandbox Agents one time.
 7. Check existing Agents and [test the new Team](aks-flex.md#8-check-the-first-agent).
 
 For an older v2 file, check Team bindings before you remove `allowedTeams`.

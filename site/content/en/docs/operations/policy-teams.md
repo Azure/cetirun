@@ -384,8 +384,12 @@ kubectl create configmap sandbox-platform -n cetirun-system --from-file=platform
 ```
 
 To change the registration later, replace the ConfigMap. Change the
-`revision` fields that describe the change. A change to the registration can
-restart or stop the Sandbox Agents that use it. If configuration coordination
+`revision` fields that describe the change. Each change of the ConfigMap
+restarts all Sandbox Agents one time, also the Agents in pools that did not
+change. The same occurs when you change a registered RuntimeClass or
+StorageClass, for example its labels. The operator restarts each Agent at its
+next check, which can take about 15 minutes. If the operator cannot use the new
+registration, it stops the Sandbox Agents. If configuration coordination
 is enabled, suspend these Agents before the change. Refer to the operator
 README's
 [coordinated configuration updates](/app/cetirun-operator/README.md#coordinated-configuration-updates).
