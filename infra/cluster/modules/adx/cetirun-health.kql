@@ -13,7 +13,7 @@
 // empty, and a counter without rows has not counted.
 .create-or-alter function with (folder = "CetiRun", docstring = "Health of the log and metrics collection: one row per cluster and check, with Status OK, Warning or Failed.", skipvalidation = "true") CollectionHealth(window: timespan = 15m) {
     let now_ = now();
-    let none = datatable(Timestamp: datetime, SeriesId: long, Labels: dynamic, Value: real, Cluster: string, Pod: string) [];
+    let none = datatable(Timestamp: datetime, SeriesId: long, Labels: dynamic, Value: real, Cluster: string, Pod: string, Host: string) [];
     let droppedRows = union isfuzzy=true none, AdxmonCollectorLogsDropped;
     // Data refused because a write-ahead log was full, or because a table
     // budget was full where ADX-Mon enforces table budgets.
@@ -35,6 +35,22 @@
         | where Timestamp > now_ - 1d | summarize Last = max(Timestamp) by Cluster
         | extend Detail = strcat("newest row ", format_timespan(now_ - Last, 'd.hh:mm:ss'), " ago");
     let clusters = union logs, metrics | distinct Cluster;
+    // A node without a connection cannot report that its data does not arrive,
+    // but kube-state-metrics still names it. Its newest sample gives the ready
+    // nodes. A node counts only if it sent metrics in the last day.
+    let readyNodes = union isfuzzy=true none, KubeNodeStatusCondition
+        | where Timestamp > now_ - window and tostring(Labels.condition) == "Ready" and tostring(Labels.status) == "true"
+        | summarize arg_max(Timestamp, Value) by Cluster, Node = tostring(Labels.node)
+        | join kind=inner (union isfuzzy=true none, KubeNodeStatusCondition
+            | where Timestamp > now_ - window | summarize Newest = max(Timestamp) by Cluster) on Cluster
+        | where Value > 0 and Timestamp > Newest - 2m;
+    let silentNodes = union isfuzzy=true none, AdxmonCollectorHealthCheck
+        | where Timestamp > now_ - 1d
+        | summarize Last = max(Timestamp) by Cluster, Node = Host
+        | where Last <= now_ - window
+        | join kind=inner readyNodes on Cluster, Node
+        | order by Cluster asc, Node asc
+        | summarize Value = toreal(count()), Nodes = make_list(Node, 20) by Cluster;
     // Counters: the increase of each series in the window, summed per cluster.
     // A series that starts in the window counted from zero, and a value below
     // the one before it means that the counter started again from zero.
@@ -84,6 +100,12 @@
     union
         freshness(logs, "Platform and Gateway logs arrive", "no logs ingested in the last day, event time unknown"),
         freshness(metrics, "Metrics arrive", "no rows in the last day"),
+        (clusters
+            | join kind=leftouter silentNodes on Cluster
+            | project Cluster, Check = "Every node sends metrics", Value = coalesce(Value, 0.0),
+                Status = iff(isnull(Value), "OK", "Failed"),
+                Detail = iff(isnull(Value), "every ready node sent metrics in the window",
+                    strcat("ready, but no metrics in the window: ", strcat_array(Nodes, ", ")))),
         (counted(dropped)
             | project Cluster, Check = "Collector dropped no log lines", Value,
                 Status = iff(Value > 0, "Failed", "OK"), Detail = strcat(tostring(Value), " lines dropped in the window")),

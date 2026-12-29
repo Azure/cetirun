@@ -548,6 +548,10 @@ dropped.
 
 - Platform or AI Gateway logs still arrive, and the metrics of the collector
   still arrive.
+- Each ready node that sent metrics in the last day still sends them. If a node
+  does not, the check gives `Failed` and names it. A node without a connection
+  cannot report its unsent data. Thus, only this check shows the failure while
+  the tunnel to an AKS Flex site is down.
 - The collector dropped no log lines, and no backlog was refused: no data was
   refused because a write-ahead log was full. ADX-Mon also measures a budget
   for each table, but the chart does not enforce these budgets, so they refuse
