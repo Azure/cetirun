@@ -19,8 +19,9 @@ import (
 )
 
 func TestIsolationAcceptsOnlyBoundCetiAdminAccess(t *testing.T) {
-	for _, test := range []string{"bound", "standard-agent", "unmarked", "admin-marker", "binding-marker", "installation", "binding-owner", "extra-owner", "other-account", "extra-subject", "ordinary-binding",
-		"same-agent", "source", "other-namespace", "secret-delete", "pod-create", "exec-get", "workload-create", "token-mint", "wildcard"} {
+	accepted := []string{"bound", "standard-agent", "same-standard-agent", "deleted-admin"}
+	for _, test := range slices.Concat(accepted, []string{"unmarked", "admin-marker", "binding-marker", "installation", "binding-owner", "extra-owner", "other-account", "extra-subject", "ordinary-binding",
+		"same-agent", "same-standard-agent-unmarked", "source", "other-namespace", "secret-delete", "pod-create", "exec-get", "workload-create", "token-mint", "wildcard"}) {
 		t.Run(test, func(t *testing.T) {
 			admin := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "operations", UID: "admin-uid", Annotations: map[string]string{cetiAdminInstallation: "installation-uid"}}}
 			agent := &api.Agent{ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "example-uid"}, Spec: api.AgentSpec{SandboxRef: "sandbox"}}
@@ -42,6 +43,14 @@ func TestIsolationAcceptsOnlyBoundCetiAdminAccess(t *testing.T) {
 			switch test {
 			case "standard-agent":
 				agent.Spec.SandboxRef = ""
+			case "same-standard-agent", "same-standard-agent-unmarked":
+				agent.Spec.SandboxRef = ""
+				binding.Namespace, binding.OwnerReferences = "cetirun-example", []metav1.OwnerReference{Owner(agent)}
+				if test == "same-standard-agent-unmarked" {
+					binding.Annotations = nil
+				}
+			case "deleted-admin":
+				binding.Subjects[0].Namespace, binding.Subjects[0].Name = "cetirun-deleted", "cetirun-deleted"
 			case "unmarked":
 				admin.Annotations, binding.Annotations = nil, nil
 			case "admin-marker":
@@ -101,7 +110,7 @@ func TestIsolationAcceptsOnlyBoundCetiAdminAccess(t *testing.T) {
 					return nil
 				}}).Build()
 			err := CheckIsolation(context.Background(), c, DefaultNamespace, "cetirun-example", "default", "registry-source-example")
-			if (err == nil) != (test == "bound") {
+			if (err == nil) != slices.Contains(accepted, test) {
 				t.Fatalf("CetiAdmin isolation result: %v", err)
 			}
 		})

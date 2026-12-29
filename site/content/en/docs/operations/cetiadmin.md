@@ -222,11 +222,7 @@ As a result, CetiAdmin can read these Secrets of each standard Agent:
 - The AI Gateway key (`ai-gateway-virtual-key`)
 - The native authentication Secret, for example `gateway-token`
 - The GitHub Copilot token of the owner (`github-copilot-token`)
-
-The operator does not copy registry credentials to a standard Agent that
-CetiAdmin can access. CetiAdmin can still read a pull Secret
-(`registry-pull-<uid>`) that was copied before CetiAdmin got this access. Refer
-to [Permissions](../reference/agent-harness.md#permissions).
+- The registry credentials of a private image (`registry-pull-<uid>`)
 
 With `kubectl exec`, CetiAdmin can also read the files in the HOME of a
 standard Agent, for example its sessions and its private memory. The data that

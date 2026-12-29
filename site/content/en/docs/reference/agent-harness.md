@@ -632,9 +632,10 @@ the Secret into the runtime namespace. The local name is
 `registry-pull-<uid-without-hyphens>`. Users do not pre-create runtime
 namespaces or Secrets.
 
-While CetiAdmin is enabled, use registry credentials only for
-[Sandbox Agents](../concepts/glossary.md#sandbox-agent). Refer to
-[Permissions](#permissions).
+While CetiAdmin is enabled, it can read the registry credentials of each
+[standard Agent](../concepts/glossary.md#standard-agent). To keep them from
+CetiAdmin, use a [Sandbox Agent](../concepts/glossary.md#sandbox-agent). Refer
+to [Permissions](#permissions).
 
 ### Installation and API
 
@@ -753,19 +754,16 @@ restrict exec to the Agent's main container and approved shell commands. This
 exception never applies to an Agent runtime identity, cross-namespace exec,
 Secret access, token issuance or admission-policy changes.
 
-For the credentials of a Sandbox Agent, the access of CetiAdmin to other Agents
-is accepted. CetiAdmin has no Secret access to the Sandbox Agent itself. The
-gate first checks that the Operator created each RoleBinding for the CetiAdmin
-installation. The CetiAdmin admission webhooks do not let CetiAdmin create
-Secrets or change workloads in the other Agent namespaces. This exception never
-applies to access to the Agent itself or to the credential namespace.
+The gate accepts the access of CetiAdmin to the Agent namespaces after it checks
+that the Operator created each RoleBinding for the CetiAdmin installation. The
+CetiAdmin admission webhooks do not let CetiAdmin create Secrets or change
+workloads there. The gate refuses access to the credential namespace. For the
+credentials of a Sandbox Agent, it also refuses Secret access and exec access to
+that Agent.
 
-CetiAdmin can read all Secrets of a
-[standard Agent](../concepts/glossary.md#standard-agent). As a result, the gate
-refuses registry credentials for standard Agents while CetiAdmin has access to
-them. Portal then does not save the credentials, or `RegistryCredentialsReady`
-is false with the reason `RegistryIsolationUnverified`. To use registry
-credentials, create a Sandbox Agent or
+As a result, CetiAdmin can read the pull Secret of a
+[standard Agent](../concepts/glossary.md#standard-agent), but not of a Sandbox
+Agent. To keep registry credentials from CetiAdmin, create a Sandbox Agent or
 [disable CetiAdmin](../operations/cetiadmin.md#disable-cetiadmin).
 
 Portal and Operator must have the packaged RBAC inspection and
