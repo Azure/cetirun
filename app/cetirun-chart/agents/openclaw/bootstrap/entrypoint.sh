@@ -10,6 +10,35 @@ else
   export TTYD_BIND_ARGS=""
 fi
 
+# On NFS, OpenClaw cannot use WAL, so a gateway that is killed during a write
+# leaves a hot rollback journal. OpenClaw reads its credentials through a read-only
+# connection, which cannot roll back, and every later start fails. Open these
+# databases for writing once before each start, so that SQLite rolls back.
+cat > /tmp/openclaw-gateway.sh << 'GATEWAY'
+#!/bin/bash
+shopt -s nullglob
+STATE_DIR=${OPENCLAW_STATE_DIR:-/home/vibe/.openclaw}
+JOURNALS=("$STATE_DIR"/state/*.sqlite-journal "$STATE_DIR"/agents/*/agent/*.sqlite-journal)
+if [ "${#JOURNALS[@]}" -gt 0 ]; then
+  python3 -I - "${JOURNALS[@]}" << 'PYTHON'
+import sqlite3
+import sys
+from pathlib import Path
+
+for journal in sys.argv[1:]:
+    database = Path(journal.removesuffix("-journal"))
+    try:
+        connection = sqlite3.connect(f"{database.as_uri()}?mode=rw", uri=True, timeout=30)
+        connection.execute("PRAGMA schema_version").fetchone()
+        connection.close()
+        print(f"openclaw-gateway: {database} is ready after an interrupted write", flush=True)
+    except sqlite3.Error as error:
+        print(f"openclaw-gateway: cannot recover {database}: {error}", file=sys.stderr, flush=True)
+PYTHON
+fi
+exec openclaw gateway "$@" --allow-unconfigured
+GATEWAY
+
 cat > /tmp/supervisord.conf << EOF
 [unix_http_server]
 file=/tmp/supervisor.sock
@@ -27,7 +56,7 @@ logfile_maxbytes=0
 pidfile=/tmp/supervisord.pid
 
 [program:openclaw]
-command=openclaw gateway $* --allow-unconfigured
+command=/bin/bash /tmp/openclaw-gateway.sh $*
 priority=40
 autorestart=true
 stopasgroup=true
