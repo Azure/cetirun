@@ -3038,8 +3038,10 @@ complete explicit authentication does not count as an identity route.
 For these identity routes, inline credentials are checked during rendering. Helm installs and upgrades
 also use `lookup` to check `providerCredentials.existingSecret` before submitting
 workloads. Create that Secret first and allow Helm to read it. Client-only
-`helm template` and GitOps renders cannot check external Secrets; use a
-cluster-connected validation before applying those manifests. Refer to the
+`helm template` and GitOps renders cannot check external Secrets.
+For a cluster-connected check, use `helm template --dry-run=server --validate`
+with Helm 3.22. With Helm 4, use `helm template --dry-run=server` without
+`--validate`. Refer to the
 [provider identity guide](../../../site/content/en/docs/operations/ai-gateway.md#azure-provider-workload-identity)
 for the complete list of conflicting key names and deployment preflight checks.
 
