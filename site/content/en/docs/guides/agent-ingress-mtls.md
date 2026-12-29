@@ -51,7 +51,9 @@ companion Service keeps its own selector and port.
 - Register `Capabilities.mutualTLS: true` and a digest-pinned endpoint image
   under `platforms.kata.ingressMTLS` or `platforms.container.ingressMTLS` in
   the platform registration. Use the key that matches the isolation type of
-  the Sandbox. A capability flag alone is not sufficient.
+  the Sandbox. For a named pool, such as an AKS Flex pool, set both under
+  `pools.<pool>`: the capability in `registration.Capabilities` and the image
+  in `platform.ingressMTLS`. A capability flag alone is not sufficient.
 - Use the pinned `Gateway` resource of the ingress gateway, which is the
   operator's `istioGateway`, and its protected Pod selector in
   `topology.ingress`. Continue to list the
@@ -108,7 +110,9 @@ operator.
 
 1. In `platform.json`, set `mutualTLS: true` in the registration of the
    isolation type, `kata` or `container`. Add `ingressMTLS` to the platform of
-   the same isolation type, with the endpoint image and no bindings yet:
+   the same isolation type, with the endpoint image and no bindings yet. For a
+   named pool, change `pools.<pool>.registration.Capabilities` and
+   `pools.<pool>.platform` instead:
 
    ```json
    "ingressMTLS": {
@@ -120,6 +124,9 @@ operator.
    Then replace the ConfigMap, as
    [The platform registration](../operations/policy-teams.md#the-platform-registration)
    shows.
+
+   > **Warning:** Each change of the ConfigMap restarts all Sandbox Agents, also
+   > the Agents without ingress mTLS. Steps 1 and 7 each change it.
 2. Select an Agent Policy for the mTLS Agents, and set `requireMTLS` on it:
 
    ```bash
@@ -175,8 +182,8 @@ operator.
    Before you treat the setup as complete, examine the TLS handshake through
    the ingress gateway.
 
-A registration has at most 128 bindings. These steps are not verified on a
-cluster.
+A registration has at most 128 bindings. These steps, a replaced client Secret
+and a rotation passed a test with an OpenClaw Agent on AKS Flex nodes.
 
 ## Externally provisioned certificates
 

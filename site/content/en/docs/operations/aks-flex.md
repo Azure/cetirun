@@ -272,6 +272,10 @@ Set `observability.adx.endpoint` and `observability.ingestorClientId` from `adx`
 Read the [target values](infrastructure.md#connect-to-the-cluster) from `$KUBECONFIG`. Set `target.kubeconfig` to its absolute path.
 Keep `platform.namespace: cetirun-system`. Use AKS storage for PostgreSQL and the default Custom runtime.
 
+Flex hosts do not have the image pull permissions of the AKS nodes.
+If an Agent image is private, set `registrySecretRef` on the Agent.
+The Pod of the Custom terminal gets no pull credentials. Use a public terminal image, or put the image on each host in the pool.
+
 Without Kata, merge these settings under `platform.values` **before the first deployment**.
 
 | Setting | Value |

@@ -66,10 +66,14 @@ its policy-bound Team. Refer to
   state did not change; see [Runs without a change](#runs-without-a-change).
   `cetiadmin.monitor.model` can run it on another model than `model.default`;
   see [Model use and budget](#model-use-and-budget).
-- CetiAdmin needs the admission server. The operator stops CetiAdmin while no
-  replica of the admission Deployment is available, or while Pods of its
-  earlier version remain. It starts CetiAdmin again after that. One replaced
-  admission Pod, for example during a node drain, does not stop CetiAdmin.
+- CetiAdmin needs the admission server. While Pods of an earlier admission
+  version remain, for example during an upgrade, the operator stops CetiAdmin.
+  It starts CetiAdmin again after that. One replaced admission Pod, for example
+  during a node drain, does not stop CetiAdmin. While no replica of the admission
+  Deployment is available, the cluster rejects the changes that CetiAdmin makes.
+  It also rejects the changes that stop CetiAdmin. As a result, CetiAdmin
+  continues to run and can read. When a replica is available again, the operator
+  stops CetiAdmin and starts it again.
 
 The `cetiadmin` Team supplies only context. Users can select this Team for
 their own Agents, but the Team gives these Agents no CetiAdmin access.
