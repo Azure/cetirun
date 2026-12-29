@@ -233,28 +233,33 @@ func (c rbacReviewer) Create(ctx context.Context, object client.Object, _ ...cli
 func TestCetiAdminAccessKeepsRegistryIsolation(t *testing.T) {
 	f := newCetiAdminFixture(t)
 	f.target("other", "engineering", api.AgentTypeHermes, true)
-	f.target("standard", "engineering", api.AgentTypeHermes, true)
-	protected, _ := f.target("protected", "engineering", api.AgentTypeHermes, true)
-	protected.Spec.SandboxRef = "protected-sandbox"
-	if err := f.kube.Update(f.ctx, protected); err != nil {
-		t.Fatal(err)
-	}
+	agent, _ := f.target("example", "engineering", api.AgentTypeHermes, true)
 	f.converge()
-	check := func(name string) error {
-		return registryauth.CheckIsolation(f.ctx, rbacReviewer{f.kube}, f.r.Runtime.registryNamespace(), instanceNamespace(name), "default", "registry-source-example")
+	check := func() error {
+		return registryauth.CheckIsolation(f.ctx, rbacReviewer{f.kube}, f.r.Runtime.registryNamespace(), instanceNamespace(agent.Name), "default", "registry-source-example")
 	}
-	// The Operator can check the credentials of an Agent before it gives
-	// CetiAdmin access to that Agent.
-	for _, bound := range []string{"other", "standard", "protected"} {
+	// The Operator can check the credentials of an Agent before or after it
+	// gives CetiAdmin access to that Agent.
+	for _, bound := range []string{"other", agent.Name} {
 		if err := f.r.ReconcileRuntimeAccess(f.ctx, bound); err != nil {
 			t.Fatal(err)
 		}
-		if err := check("protected"); err != nil {
-			t.Fatalf("access to %s blocks the credentials of a Sandbox Agent: %v", bound, err)
+		if err := check(); err != nil {
+			t.Fatalf("access to %s blocks the credentials of a standard Agent: %v", bound, err)
 		}
-		if err := check("standard"); !errors.Is(err, registryauth.ErrIsolation) {
-			t.Fatalf("access to %s: credentials of a standard Agent were accepted: %v", bound, err)
-		}
+	}
+	agent.Spec.SandboxRef = "example-sandbox"
+	if err := f.kube.Update(f.ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); !errors.Is(err, registryauth.ErrIsolation) {
+		t.Fatalf("CetiAdmin still has Secret access to a Sandbox Agent, but its credentials were accepted: %v", err)
+	}
+	if err := f.r.ReconcileRuntimeAccess(f.ctx, agent.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatalf("access to other Agents blocks the credentials of a Sandbox Agent: %v", err)
 	}
 }
 
