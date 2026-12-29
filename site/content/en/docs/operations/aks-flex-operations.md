@@ -282,20 +282,51 @@ When AKS reports `Succeeded`, resume at `kubelogin convert-kubeconfig` in step 2
 
 ### Restore a missing taint
 
-The ARM pool settings and the live Node can differ. Check both.
-If the dedicated gateway lacks its taint, suspend scheduling and check for unintended workloads.
+Check the Flex gateway pool, each Azure Machine and its Kubernetes Node.
+Unbounded-Net removes `net.unbounded-cloud.io/gateway-node=true:NoSchedule` from a Flex host without a gateway label.
+Use `flex-gw` for the taint value, including before you remove a label for maintenance.
+
+A pool update sets the default for new hosts. An existing Machine keeps its own taints.
+Both Azure commands replace the list of taints that they manage. Include any other required taints.
+The examples assume that the gateway taint is the only one.
+
+```bash
+az aks nodepool update "${rg[@]}" --cluster-name "$AKS" -n flexgw \
+  --node-taints net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule
+az aks machine list "${rg[@]}" --cluster-name "$AKS" --nodepool-name flexgw \
+  --query '[].{Machine:name,Node:properties.kubernetes.nodeName,Taints:properties.kubernetes.nodeTaints}'
+```
+
+Correct one gateway at a time. Match `MACHINE` to the Node `FLEX_GATEWAY` in the list.
+Stop if the names do not match the recorded pair. Keep the gateway label in place.
 
 ```bash
 kubectl cordon "$FLEX_GATEWAY"
-kubectl get pods -A --field-selector "spec.nodeName=$FLEX_GATEWAY"
-kubectl taint node "$FLEX_GATEWAY" net.unbounded-cloud.io/gateway-node=true:NoSchedule
+az aks machine update "${rg[@]}" --cluster-name "$AKS" --nodepool-name flexgw \
+  --machine-name "$MACHINE" --node-taints net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule
+az aks machine show "${rg[@]}" --cluster-name "$AKS" --nodepool-name flexgw \
+  --machine-name "$MACHINE" --query properties.kubernetes.nodeTaints
+kubectl get node "$FLEX_GATEWAY" -o jsonpath='{.spec.taints}'
+kubectl get pods -A --field-selector "spec.nodeName=$FLEX_GATEWAY" \
+  -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,OWNER:.metadata.ownerReferences[*].kind'
+```
+
+Require `flex-gw:NoSchedule` on the Machine and the Node. If only the Node differs, run
+`kubectl taint node "$FLEX_GATEWAY" net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule --overwrite` and verify it again.
+A live Node edit alone does not update the Machine.
+
+`NoSchedule` does not evict running Pods. Review all Pods, including DaemonSet Pods.
+Move unintended workloads with their owners. Check disruption budgets and local data first.
+Pods without a controller have no automatic replacement. If the gateway label is missing, verify the host and restore the label.
+
+```bash
 kubectl label node "$FLEX_GATEWAY" node-restriction.kubernetes.io/unbounded-gateway-pool=flex-gw-site-a
 kubectl get gatewaypools -o wide
 kubectl get node "$FLEX_GATEWAY" -o jsonpath='{.spec.taints}'
 ```
 
-After you confirm membership and the taint, run `kubectl uncordon "$FLEX_GATEWAY"`.
-Resume with the worker label. Do not label the same gateway again.
+After you confirm the taint, membership and workload placement, run `kubectl uncordon "$FLEX_GATEWAY"`.
+During the installation, resume with the worker label. Do not label the same gateway again.
 
 ## Check the pool
 
@@ -363,11 +394,69 @@ The local draft keeps `registration.Available: false` and `platform.adapter.qual
 3. If missing, first install a release that supports both patches with its matching `kubectl-unbounded`.
    Check its effect on the [Cilium settings](#network-settings).
 4. Recheck WireGuard, `node.manageSameSitePodRoutes: true` and [reserved host addresses](#check-reserved-host-addresses) on existing nodes.
-5. Upgrade AKS manually. Update each pool and host with the matching bootstrap artifacts.
+5. Upgrade the control plane. Then upgrade each AKS pool, one at a time.
    Check each new node as it joins, including temporary nodes in the system pool.
    Before a manual drain, verify both the replacement and the remaining nodes. Check again after Pods move.
-6. Refresh the measurements and repeat [Check the cluster](#check-the-cluster) after each pool.
-7. Verify failover on both sides, a new claim, existing HOME data, DNS and a model request.
+6. [Upgrade each Flex host](#upgrade-a-flex-host).
+7. Refresh the measurements and repeat [Check the cluster](#check-the-cluster) after each pool.
+8. Verify failover on both sides, a new claim, existing HOME data, DNS and a model request.
+
+### Upgrade a Flex host
+
+> **Warning:** An upgrade replaces the Kubernetes Node. The new Node lacks its protected label.
+> Until an administrator restores it, new Agents cannot use the worker and a gateway cannot join its pool.
+> A pool upgrade can replace the next Node before you restore the first label.
+
+Upgrade one host at a time with the [AKS procedure for one machine](https://learn.microsoft.com/azure/aks/manage-and-remove-flex-nodes#upgrade-one-machine-first).
+Verify spare capacity on a `Ready` worker in the same pool or a second healthy gateway on the same site.
+If no replacement is available, plan for an outage. Check that the collector has sent its data.
+The Flex agent removes the old worker file system, including any remaining local backlog.
+
+1. Set `POOL` to the FlexNodes pool and `K8S_VERSION` to the supported target patch of the upgraded control plane.
+   Match the Azure `MACHINE` and Kubernetes `NODE` to the enrollment record. Record the current Node UID.
+
+   ```bash
+   az aks machine list "${rg[@]}" --cluster-name "$AKS" --nodepool-name "$POOL" \
+     --query '[].{Machine:name,Node:properties.kubernetes.nodeName,Taints:properties.kubernetes.nodeTaints}'
+   kubectl get node "$NODE" -o custom-columns='UID:.metadata.uid,TAINTS:.spec.taints'
+   ```
+
+2. **Gateways only:** [correct the taint](#restore-a-missing-taint) on the pool, Machine and Node first.
+   Remove the protected label. Confirm that the gateway has left the pool and traffic still flows through the remaining gateway.
+
+   ```bash
+   kubectl label node "$NODE" node-restriction.kubernetes.io/unbounded-gateway-pool-
+   kubectl get gatewaypool flex-gw-site-a -o jsonpath='{.status.nodes[*].name}'
+   ```
+
+3. Set the Machine target. Check the returned Node name, version and taints. Stop unless the state is `Succeeded` and all three match.
+
+   ```bash
+   az aks machine update "${rg[@]}" --cluster-name "$AKS" --nodepool-name "$POOL" \
+     --machine-name "$MACHINE" --kubernetes-version "$K8S_VERSION" -o none
+   az aks machine show "${rg[@]}" --cluster-name "$AKS" --nodepool-name "$POOL" --machine-name "$MACHINE" \
+     --query 'properties.{State:provisioningState,Node:kubernetes.nodeName,Version:kubernetes.orchestratorVersion,Taints:kubernetes.nodeTaints}'
+   ```
+
+4. Drain the Node. If the drain fails, stop and review unmanaged Pods, local data and disruption budgets.
+   Only a successful drain permits Node deletion. The Flex agent starts the upgrade when the Node disappears.
+
+   ```bash
+   kubectl drain "$NODE" --ignore-daemonsets --timeout=10m &&
+     kubectl delete node "$NODE" &&
+     kubectl wait --for=create "node/$NODE" --timeout=5m &&
+     kubectl wait --for=condition=Ready "node/$NODE" --timeout=10m &&
+     kubectl get node "$NODE" -o custom-columns='UID:.metadata.uid,VERSION:.status.nodeInfo.kubeletVersion,TAINTS:.spec.taints'
+   ```
+
+5. Require the same name, a new UID, `Ready`, the target kubelet version and the role taint.
+   Verify the host address and [restore only its role label](aks-flex.md#4-join-the-hosts).
+   Before the next host, check gateway membership and traffic, or wait for the Agents to report `Ready`.
+
+After the last host, run `az aks nodepool upgrade` for the pool with the same version.
+Verify each Node UID, version, label and taint again. In the patch upgrade test, both gateways kept their new UIDs.
+
+The Flex agent has no automatic rollback. If a host does not return, look at `journalctl -u aks-flex-node-agent` on the host.
 
 ## Upgrade the platform registration
 
@@ -425,10 +514,15 @@ give the full port list.
 2. Set `Site.spec.nodeCidrs` to the AKS subnet for `cluster` and the LAN range for `flex-site-a`.
    Match `podCidrAssignments` to each site. Keep `manageCniPlugin: false` and `tunnelProtocol: WireGuard`.
 3. Assign `cluster` to `extgw1`. Replace any direct assignment from `flex-site-a` to `extgw1` with `flex-site-a` to `flex-gw-site-a`.
-4. Peer both pools over WireGuard. Keep `healthCheckSettings.enabled: true` on both pools and their peering.
+4. Peer both pools over WireGuard. Keep the `healthCheckSettings` of the example on both assignments, both gateway pools and their peering.
 5. Put the NFS server `/32` in both `GatewayPool.spec.routedCidrs` on `flex-gw-site-a` and `Site.spec.localCidrs` on `flex-site-a`.
 6. In `$WORK/cilium-values.yaml`, set `ipv4NativeRoutingCIDR` to the entire Pod range.
    Use these [Cilium settings](/examples/native-sandbox/aks-flex/cilium-values.yaml) for a path MTU of 1500.
+
+The example sets `transmitInterval: 1s`, `receiveInterval: 1s` and `detectMultiplier: 3` for two sites in one Azure region.
+The nominal detection interval is 3 seconds. The Unbounded-Net defaults give 45 seconds.
+Application recovery can take longer. Packet loss can trigger false alarms.
+Test failover and recovery with the delay and loss of your link before you rely on these settings.
 
 Keep `ipam.mode: kubernetes` and `routingMode: native`.
 Set `enableIPv4Masquerade`, `kubeProxyReplacement`, `socketLB.enabled` and `encryption.enabled` to `false`.

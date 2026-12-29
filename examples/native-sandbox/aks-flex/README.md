@@ -62,7 +62,7 @@ clusters:
 | AKS network settings | `networkPlugin: none`, `localDNSProfile.mode: Disabled` on all AKS pools |
 | AKS managed Istio | `asm-1-31` (`asm-1-30+`), explicit `proxyRedirectionMechanism: InitContainers` (never `CNIChaining`), `externalTrafficPolicy: Local` on `svc/aks-istio-ingressgateway-external` |
 | AKS Flex Node agent | `AKSFlexNode v0.4.0` |
-| Unbounded-Net | `v0.27.0` or `v0.30.0` (`kubectl-unbounded` matching operator release; `node.manageSameSitePodRoutes: true` in `cm/unbounded-net-config`; `Site.spec.tunnelProtocol: WireGuard`; `>= 2` public-IP `extgw1` User-pool gateway nodes with `healthCheckSettings.enabled: true`) |
+| Unbounded-Net | `v0.27.0` or `v0.30.0` (`kubectl-unbounded` matching operator release; `node.manageSameSitePodRoutes: true` in `cm/unbounded-net-config`; `Site.spec.tunnelProtocol: WireGuard`; `>= 2` public-IP `extgw1` User-pool gateway nodes; `healthCheckSettings` with `enabled: true`, `transmitInterval: 1s`, `receiveInterval: 1s` and `detectMultiplier: 3` on the assignments, gateway pools and peerings) |
 | Cilium | `1.20.5` (`ipam.mode: kubernetes`, `routingMode: native`, `ipv4NativeRoutingCIDR: "10.83.0.0/16"`, `enableIPv4Masquerade: false`, `devices: ["eth+", "en+", "bond+"]`, `kubeProxyReplacement: false`, `socketLB.enabled: false`, `encryption.enabled: false`, `MTU: 1420`) |
 | NFS CSI driver | `csi-driver-nfs v4.11.0` (`nfs.csi.k8s.io`, NFSv4.1) |
 | Flex host kernel / iptables | Linux `7.0+` with `wireguard`, `xt_owner`, `iptable_nat`, `xt_REDIRECT`, and `NET_ADMIN`-only `iptables-nft` |
@@ -86,9 +86,10 @@ clusters:
    ports and cannot share one node; `>= 1` host for the `v0.27.0` singleton)** —
    either keep the AKS `System` pool untainted (do **not** set
    `CriticalAddonsOnly=true:NoSchedule`) or run a separate untainted trusted AKS
-   `User` node pool alongside `extgw1`. Unbounded taints every `GatewayPool` node
-   with `net.unbounded-cloud.io/gateway-node=true:NoSchedule`, and Flex nodes
-   carry gateway or `cetirun.microsoft.com/flex` `NoSchedule` taints. Unbounded's
+   `User` node pool alongside `extgw1`. Unbounded adds
+   `net.unbounded-cloud.io/gateway-node=true:NoSchedule` to AKS gateways.
+   Flex gateways use the value `flex-gw`. Workers have a pool-specific
+   `cetirun.microsoft.com/flex` `NoSchedule` taint. Unbounded's
    control-plane Deployments (`unbounded-operator`, `unbounded-net-controller`,
    `machina-controller`) tolerate none of those taints: if `system` carries
    `CriticalAddonsOnly`, `extgw1` is the only AKS `User` pool, and Flex nodes are
@@ -99,8 +100,9 @@ clusters:
    routes to an external Flex-LAN NFS server via `flex-gw-*` (`type: Internal`,
    `routedCidrs`), dedicate separate Flex gateway host(s) outside every Agent
    worker pool:
-   - Register each Flex gateway host with the `net.unbounded-cloud.io/gateway-node=true:NoSchedule`
-     taint already set, verify the taint, and apply the `NodeRestriction`-protected
+   - Register each Flex gateway host with the `net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule`
+     taint already set. Do not use the value `true`: Unbounded removes it from a
+     host without the gateway label. Verify the taint, and apply the `NodeRestriction`-protected
      gateway selector label `node-restriction.kubernetes.io/unbounded-gateway-pool=flex-gw-site-a`
      (or `flex-gw-site-b`) as cluster administrator so `GatewayPool/flex-gw-*` has
      non-empty membership and Flex worker kubelets cannot self-label into it. Never

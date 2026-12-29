@@ -20,17 +20,21 @@
 #   untainted trusted AKS User node pool outside extgw1, because Unbounded
 #   control-plane Deployments (unbounded-operator, unbounded-net-controller,
 #   machina-controller) tolerate neither CriticalAddonsOnly,
-#   net.unbounded-cloud.io/gateway-node=true:NoSchedule, nor cetirun.microsoft.com/flex taints.
+#   net.unbounded-cloud.io/gateway-node:NoSchedule, nor cetirun.microsoft.com/flex taints.
 # - At least 2 public-IP AKS gateway nodes in a dedicated User pool labeled
 #   net.unbounded-cloud.io/gateway=aks-public, with bidirectional WireGuard UDP
 #   51820-51899 allowed on both site-local internal gateway paths (AKS nodes <->
 #   extgw1 internal IPs and Flex workers <-> flex-gw-* internal LAN IPs, plus
 #   intra-site node-to-node WireGuard) and cross-site extgw1 public IPs.
 # - Dedicated Flex gateway node(s) per Flex site outside all Agent worker pools:
-#   register them with net.unbounded-cloud.io/gateway-node=true:NoSchedule, verify
+#   register them with net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule
+#   (Unbounded removes the value "true" from a host without the label below), verify
 #   the taint, then label as cluster administrator with
 #   node-restriction.kubernetes.io/unbounded-gateway-pool=flex-gw-site-a (never
 #   apply node-restriction.kubernetes.io/cetirun-pool to Flex gateway nodes).
+# - Use one check per second with a multiplier of 3 on assignments, gateway pools
+#   and peerings. The nominal detection interval is 3s (upstream default: 45s).
+#   Test application recovery with the delay and loss of the actual link.
 # - Replace all example CIDRs and NFS server /32 addresses with your disjoint site values.
 apiVersion: unbounded-cloud.io/v1alpha3
 kind: Site
@@ -122,6 +126,9 @@ spec:
   tunnelProtocol: WireGuard
   healthCheckSettings:
     enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 # Dedicated Internal GatewayPool on Flex Site A (outside worker pools) using a
 # NodeRestriction-protected selector so Flex worker kubelets cannot self-label into it.
@@ -138,6 +145,9 @@ spec:
     - "10.82.1.6/32"
   healthCheckSettings:
     enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPool
@@ -152,6 +162,9 @@ spec:
     - "10.82.2.6/32"
   healthCheckSettings:
     enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: SiteGatewayPoolAssignment
@@ -166,6 +179,11 @@ spec:
   gatewayPools:
     - extgw1
   tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 # Replaces direct flex-site-a -> extgw1 assignment when flex-gw-site-a is active.
 # Pin tunnelProtocol: WireGuard explicitly so Internal assignments never fall back to Auto (GENEVE).
@@ -182,6 +200,11 @@ spec:
   gatewayPools:
     - flex-gw-site-a
   tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: SiteGatewayPoolAssignment
@@ -196,6 +219,11 @@ spec:
   gatewayPools:
     - flex-gw-site-b
   tunnelProtocol: WireGuard
+  healthCheckSettings:
+    enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPoolPeering
@@ -209,6 +237,9 @@ spec:
   tunnelProtocol: WireGuard
   healthCheckSettings:
     enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPoolPeering
@@ -222,3 +253,6 @@ spec:
   tunnelProtocol: WireGuard
   healthCheckSettings:
     enabled: true
+    transmitInterval: 1s
+    receiveInterval: 1s
+    detectMultiplier: 3

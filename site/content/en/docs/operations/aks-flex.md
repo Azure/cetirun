@@ -176,9 +176,11 @@ az aks nodepool get-bootstrap-data -h >/dev/null
 az aks nodepool add -h 2>&1 | grep FlexNodes
 pool=("${rg[@]}" --cluster-name "$AKS" --mode User --vm-set-type FlexNodes \
   --kubernetes-version "$K8S_VERSION" --max-pods 250 --max-unavailable 1)
-az aks nodepool add "${pool[@]}" -n flexgw --node-taints net.unbounded-cloud.io/gateway-node=true:NoSchedule
+az aks nodepool add "${pool[@]}" -n flexgw --node-taints net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule
 az aks nodepool add "${pool[@]}" -n flexa --node-taints cetirun.microsoft.com/flex=flex-site-a:NoSchedule
 ```
+
+Keep the value `flex-gw`. A new host has no gateway label. Until you set the label, Unbounded-Net removes a gateway taint with the value `true`, and other Pods can start on the host.
 
 Follow [Host enrollment](aks-flex-operations.md#host-enrollment) for each host.
 Verify each address and taint on the Node. Use its name for `FLEX_GATEWAY` or `WORKER`.
@@ -187,7 +189,7 @@ Verify each address and taint on the Node. Use its name for `FLEX_GATEWAY` or `W
 kubectl get nodes -o custom-columns='NAME:.metadata.name,ADDRESS:.status.addresses,TAINTS:.spec.taints'
 ```
 
-If the gateway taint is missing, [restore it](aks-flex-operations.md#restore-a-missing-taint) before you continue.
+If the gateway taint is missing or has the value `true`, [restore it](aks-flex-operations.md#restore-a-missing-taint) before you continue.
 As a cluster administrator, apply only the label for each role.
 
 ```bash
