@@ -3020,6 +3020,29 @@ one of them, the two have different passwords. Then the replicas no longer
 share budgets. When `redis.passwordSecret` is set, the chart generates no
 Valkey password, and both Valkey and the AI Gateway read your password.
 
+### Azure provider Workload Identity
+
+Enable `providerIdentity.enabled` and set `providerIdentity.clientId` to use
+the ServiceAccount's federated identity for Azure provider calls. Mixed model
+lists can retain explicit API keys, tokens, service principals, or
+username/password credentials in their `litellm_params`.
+
+If a configured `azure_ai/` or `azure/` route relies on Workload Identity,
+the chart rejects provider Secret keys that would select other authentication,
+including default API keys, `AZURE_CLIENT_SECRET`, tokens, passwords,
+certificates, credential selectors and token audience overrides. Use distinct
+Secret keys and explicit `os.environ/NAME` model parameters for the other
+credentials. The chart preserves existing model parameters and references;
+complete explicit authentication does not count as an identity route.
+
+For these identity routes, inline credentials are checked during rendering. Helm installs and upgrades
+also use `lookup` to check `providerCredentials.existingSecret` before submitting
+workloads. Create that Secret first and allow Helm to read it. Client-only
+`helm template` and GitOps renders cannot check external Secrets; use a
+cluster-connected validation before applying those manifests. Refer to the
+[provider identity guide](../../../site/content/en/docs/operations/ai-gateway.md#azure-provider-workload-identity)
+for the complete list of conflicting key names and deployment preflight checks.
+
 ### Changing a credential takes a restart
 
 The AI Gateway reads its credentials from environment variables when it starts.

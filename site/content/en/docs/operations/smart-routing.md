@@ -118,6 +118,13 @@ does not work. The
 [AI Gateway chart README](/app/cetirun-ai-gateway/chart/README.md#pricing-a-deployment)
 shows how to set a price yourself.
 
+For `azure_ai/Microsoft-Decision-1.1`, configure the classifier's
+`max_input_tokens` in `model_info` and its explicit `input_cost_per_token` and
+`output_cost_per_token` in `litellm_params`, not in `model_info`. When multiple
+backends share the logical `decision-1` name, each backend must supply its own
+provider settings, price and input limit. The deployment validates every entry
+before running Helm.
+
 Each `api_key: os.environ/<NAME>` reads the key `<NAME>` of the provider-key
 Secret. Add each key to the Secret before the run. Then run `make deploy`, as
 in [Install CetiRun](../getting-started/platform.md#7-run-the-plan-and-the-deployment). A change

@@ -15,6 +15,12 @@ spec:
       annotations:
         {{- /* Roll the pods when the generated configuration changes. */}}
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if dig "enabled" false (.Values.providerIdentity | default dict) }}
+        {{- /* The webhook injects client and tenant only when the Pod is created.
+        Removing a tenant override must also roll back to the webhook default. */}}
+        {{- $tenant := get (.Values.serviceAccount.annotations | default dict) "azure.workload.identity/tenant-id" | default "" }}
+        checksum/provider-identity: {{ dict "clientId" .Values.providerIdentity.clientId "tenantId" $tenant | toJson | sha256sum | quote }}
+        {{- end }}
         {{- if and .Values.providerCredentials.inline (not .Values.providerCredentials.existingSecret) }}
         {{- /* Credentials reach the proxy as environment variables, read once at
         startup. Without this, changing an inline value updated the Secret while
@@ -37,9 +43,10 @@ spec:
         chart admission policy lets only the ReplicaSet controller create Pods
         with it in this namespace. It is not part of the Deployment selector. */}}
         sandbox.cetirun.microsoft.com/peer: ai-gateway
-        {{- if dig "enabled" false (.Values.content | default dict) }}
+        {{- if or (dig "enabled" false (.Values.content | default dict)) (dig "enabled" false (.Values.providerIdentity | default dict)) }}
         {{- /* The workload identity webhook gives the Pod a token for the
-        identity named on its ServiceAccount, which writes the content database. */}}
+        identity named on its ServiceAccount, which calls Azure model providers
+        or writes the content database. */}}
         azure.workload.identity/use: "true"
         {{- end }}
     spec:
