@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -15,6 +16,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/runtimebindings"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -193,6 +195,66 @@ func TestCetiAdminNativeCustomAccessUsesNamespaceOwnership(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// rbacReviewer answers a SubjectAccessReview from the RBAC objects of a fixture.
+type rbacReviewer struct{ client.Client }
+
+func (c rbacReviewer) Create(ctx context.Context, object client.Object, _ ...client.CreateOption) error {
+	review := object.(*authorizationv1.SubjectAccessReview)
+	access := review.Spec.ResourceAttributes
+	resource := access.Resource
+	if access.Subresource != "" {
+		resource += "/" + access.Subresource
+	}
+	bindings, clusterBindings := &rbacv1.RoleBindingList{}, &rbacv1.ClusterRoleBindingList{}
+	if err := errors.Join(c.List(ctx, bindings), c.List(ctx, clusterBindings)); err != nil {
+		return err
+	}
+	for _, binding := range clusterBindings.Items {
+		bindings.Items = append(bindings.Items, rbacv1.RoleBinding{Subjects: binding.Subjects, RoleRef: binding.RoleRef})
+	}
+	for _, binding := range bindings.Items {
+		if binding.Namespace != "" && binding.Namespace != access.Namespace || !slices.ContainsFunc(binding.Subjects, func(subject rbacv1.Subject) bool {
+			return review.Spec.User == "system:serviceaccount:"+subject.Namespace+":"+subject.Name
+		}) {
+			continue
+		}
+		role := &rbacv1.ClusterRole{}
+		if err := c.Get(ctx, client.ObjectKey{Name: binding.RoleRef.Name}, role); err != nil {
+			return err
+		}
+		review.Status.Allowed = review.Status.Allowed || controllerRulesAllow(role.Rules, access.Group, resource, access.Verb, access.Name)
+	}
+	return nil
+}
+
+func TestCetiAdminAccessKeepsRegistryIsolation(t *testing.T) {
+	f := newCetiAdminFixture(t)
+	f.target("other", "engineering", api.AgentTypeHermes, true)
+	f.target("standard", "engineering", api.AgentTypeHermes, true)
+	protected, _ := f.target("protected", "engineering", api.AgentTypeHermes, true)
+	protected.Spec.SandboxRef = "protected-sandbox"
+	if err := f.kube.Update(f.ctx, protected); err != nil {
+		t.Fatal(err)
+	}
+	f.converge()
+	check := func(name string) error {
+		return registryauth.CheckIsolation(f.ctx, rbacReviewer{f.kube}, f.r.Runtime.registryNamespace(), instanceNamespace(name), "default", "registry-source-example")
+	}
+	// The Operator can check the credentials of an Agent before it gives
+	// CetiAdmin access to that Agent.
+	for _, bound := range []string{"other", "standard", "protected"} {
+		if err := f.r.ReconcileRuntimeAccess(f.ctx, bound); err != nil {
+			t.Fatal(err)
+		}
+		if err := check("protected"); err != nil {
+			t.Fatalf("access to %s blocks the credentials of a Sandbox Agent: %v", bound, err)
+		}
+		if err := check("standard"); !errors.Is(err, registryauth.ErrIsolation) {
+			t.Fatalf("access to %s: credentials of a standard Agent were accepted: %v", bound, err)
+		}
 	}
 }
 
