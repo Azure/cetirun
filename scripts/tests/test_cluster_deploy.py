@@ -1040,6 +1040,20 @@ class CollectionHealthTests(unittest.TestCase):
         self.assertNotRegex(freshness, r"(?i)\bmissing\s*:")  # Reserved in KQL.
         self.assertRegex(freshness, r"Status = iff\(isnull\(Last\) or now_ - Last > window,")
 
+    def test_a_ready_node_that_sends_nothing_fails(self):
+        # The collector of a node without a connection cannot report its backlog, so the node inventory of
+        # kube-state-metrics, which runs on another node, decides.
+        health, = kusto_commands("cetirun-health.kql")
+        health = " ".join(health.split())
+        ready = health.split("let readyNodes = ", 1)[1].split(";", 1)[0]
+        self.assertIn('tostring(Labels.condition) == "Ready" and tostring(Labels.status) == "true"', ready)
+        self.assertIn("Value > 0 and Timestamp > Newest - 2m", ready)  # Not a node that was removed in the window.
+        silent = health.split("let silentNodes = ", 1)[1].split(";", 1)[0]
+        self.assertIn("AdxmonCollectorHealthCheck | where Timestamp > now_ - 1d", silent)  # Not a node without a collector.
+        self.assertIn("where Last <= now_ - window | join kind=inner readyNodes on Cluster, Node", silent)
+        check = health.split('Check = "Every node sends metrics"', 1)[1]
+        self.assertIn('Status = iff(isnull(Value), "OK", "Failed")', check)
+
     def test_a_metric_table_that_does_not_exist_reads_as_empty(self):
         # ADX-Mon creates the table of a metric with its first value. A counter with labels, such as the refused
         # records, has no table until it first counts, and some metrics exist only in some versions: v0.3.0 has no
