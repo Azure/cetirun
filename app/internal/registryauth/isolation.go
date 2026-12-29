@@ -44,6 +44,7 @@ func CheckIsolation(ctx context.Context, c client.Client, sourceNS, targetNS, de
 	}
 	runtimeSubjects[add(targetNS, desiredSA)] = true
 	agentNamespaces := map[string]bool{targetNS: true}
+	agentByNamespace := map[string]*api.Agent{}
 	secretNames = slices.Clone(secretNames)
 	agents := &api.AgentList{}
 	if c.List(ctx, agents) != nil {
@@ -52,6 +53,7 @@ func CheckIsolation(ctx context.Context, c client.Client, sourceNS, targetNS, de
 	for _, agent := range agents.Items {
 		ns := "cetirun-" + agent.Name
 		agentNamespaces[ns] = true
+		agentByNamespace[ns] = &agent
 		// Every workload is checked against this operation's two Secrets.
 		// Named RBAC grants are inspected separately, including other namespaces.
 		if ns == targetNS {
@@ -90,6 +92,7 @@ func CheckIsolation(ctx context.Context, c client.Client, sourceNS, targetNS, de
 	if err != nil {
 		return ErrIsolation
 	}
+	cetiAdmin := cetiAdminGrants(inventory.bindings, agentByNamespace, sourceNS, targetNS)
 	slices.Sort(secretNames)
 	secretNames = slices.Compact(secretNames)
 	checks := []authorizationv1.ResourceAttributes{}
@@ -133,7 +136,8 @@ func CheckIsolation(ctx context.Context, c client.Client, sourceNS, targetNS, de
 				}
 				terminalExec := terminalVerified && access.Group == "" && access.Resource == "pods" &&
 					access.Subresource == "exec" && (access.Verb == "get" || access.Verb == "create") && access.Namespace == subject.namespace
-				if review.Status.Allowed && !terminalExec {
+				cetiAdminBound := cetiAdmin[cetiAdminGrant{review.Spec.User, access.Namespace}] && cetiAdminAccess(access)
+				if review.Status.Allowed && !terminalExec && !cetiAdminBound {
 					return ErrIsolation
 				}
 				return nil
