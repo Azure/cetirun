@@ -22,6 +22,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "app/cetirun-ai-gateway/chart"
+OFFLINE_ENV = {**os.environ, "KUBECONFIG": os.devnull, "HELM_REGISTRY_CONFIG": os.devnull}
 SPEC = importlib.util.spec_from_file_location("identity_deployment", ROOT / "scripts/cetirun_platform_deploy.py")
 DEPLOY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DEPLOY)
@@ -165,6 +166,15 @@ def secret_api():
 
 @unittest.skipUnless(shutil.which("helm"), "requires Helm")
 class IdentityCredentialChartTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        version = subprocess.check_output(
+            ["helm", "version", "--short"], env=OFFLINE_ENV, text=True, timeout=30,
+        )
+        if not version.startswith(("v3.", "v4.")):
+            raise RuntimeError("AI Gateway chart tests require Helm 3 or 4")
+        cls.helm3 = version.startswith("v3.")
+
     def render(self, gateway, *, server=None, upgrade=False):
         with tempfile.TemporaryDirectory(prefix="cetirun-identity-chart-") as temporary:
             root = Path(temporary)
@@ -180,13 +190,14 @@ class IdentityCredentialChartTests(unittest.TestCase):
                     "users": [{"name": "synthetic", "user": {}}],
                 }))
                 kubeconfig.chmod(0o600)
-                # This API exercises discovery and Secret lookup, not Kubernetes
-                # OpenAPI schemas. Keep Helm's real rendering and lookup active.
+                # Helm 3 needs --validate for resource discovery in addition to
+                # --dry-run=server for lookup. Helm 4 rejects the combination.
                 command.extend(["--kubeconfig", str(kubeconfig), "--dry-run=server", "--disable-openapi-validation"])
+                if self.helm3:
+                    command.append("--validate")
             if upgrade:
                 command.append("--is-upgrade")
-            return subprocess.run(command, text=True, capture_output=True, check=False, timeout=30,
-                                  env={**os.environ, "KUBECONFIG": "/dev/null", "HELM_REGISTRY_CONFIG": "/dev/null"})
+            return subprocess.run(command, text=True, capture_output=True, check=False, timeout=30, env=OFFLINE_ENV)
 
     def assert_conflict(self, result, key):
         self.assertNotEqual(result.returncode, 0)
@@ -219,9 +230,13 @@ class IdentityCredentialChartTests(unittest.TestCase):
         self.assertEqual(offline.returncode, 0, offline.stderr)
         with secret_api() as (state, server):
             state["missing"] = True
-            missing = self.render(gateway, server=server)
-            self.assertNotEqual(missing.returncode, 0)
-            self.assertIn("requires existing provider Secret", missing.stderr)
+            for upgrade in (False, True):
+                with self.subTest(upgrade=upgrade):
+                    state["requests"].clear()
+                    missing = self.render(gateway, server=server, upgrade=upgrade)
+                    self.assertIn("/api/v1/namespaces/default/secrets/provider-creds", state["requests"])
+                    self.assertNotEqual(missing.returncode, 0)
+                    self.assertIn("requires existing provider Secret", missing.stderr)
             state["missing"], state["denied"] = False, True
             denied = self.render(gateway, server=server)
             self.assertNotEqual(denied.returncode, 0)
