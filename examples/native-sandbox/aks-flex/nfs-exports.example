@@ -9,8 +9,8 @@
 #    or a wide subnet CIDR shared by multiple pools.
 # 2. Keep Flex gateway nodes strictly outside every Agent worker pool (no
 #    node-restriction.kubernetes.io/cetirun-pool label and no cetirun.microsoft.com/flex
-#    taint; Unbounded also taints gateway nodes with
-#    net.unbounded-cloud.io/gateway-node=true:NoSchedule).
+#    taint; their FlexNodes pool sets the taint
+#    net.unbounded-cloud.io/gateway-node=flex-gw:NoSchedule).
 # 3. Standard Linux 'secure' exports (default) work without 'insecure' because
 #    UNBOUNDED-MASQUERADE on flex-gw-* translates AKS csi-nfs-controller traffic
 #    to the flex-gw-* LAN IP while preserving privileged source ports (< 1024).
