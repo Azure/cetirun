@@ -66,15 +66,19 @@ RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "https://github.com/
     rm -rf /tmp/libvncserver*
 
 # Build xorg-server (Xvfb only)
-# Source switched from www.x.org (releases/individual/xserver/ now 404s for all
-# versions) to the GitLab freedesktop archive, which is what Arch Linux and
-# other distros use as the upstream source today.
+# Use the official X.org release archive with Buildroot's mirror as fallback;
+# gitlab.freedesktop.org rate-limits unauthenticated CI runner IPs with HTTP 429.
 ARG XORG_SERVER_VERSION=21.1.23
-ARG XORG_SERVER_SHA256=ad979d4984c5eaba53dcc1cea369d2fb6f9cca8df473db160a25704b7f67c997
-RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "https://gitlab.freedesktop.org/xorg/xserver/-/archive/xorg-server-${XORG_SERVER_VERSION}/xserver-xorg-server-${XORG_SERVER_VERSION}.tar.gz" -o /tmp/xorg-server.tar.gz && \
-    echo "${XORG_SERVER_SHA256}  /tmp/xorg-server.tar.gz" | sha256sum --check && \
-    tar xzf /tmp/xorg-server.tar.gz -C /tmp && \
-    cd /tmp/xserver-xorg-server-${XORG_SERVER_VERSION} && \
+ARG XORG_SERVER_SHA256=e39832e5617dadaf072fdf9f0e19e5d2e1c2a13607ac280bac1aba9f8fe14634
+RUN (curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 120 \
+      "https://xorg.freedesktop.org/archive/individual/xserver/xorg-server-${XORG_SERVER_VERSION}.tar.xz" \
+      -o /tmp/xorg-server.tar.xz || \
+     curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 120 \
+      "https://sources.buildroot.net/xserver_xorg-server/xorg-server-${XORG_SERVER_VERSION}.tar.xz" \
+      -o /tmp/xorg-server.tar.xz) && \
+    echo "${XORG_SERVER_SHA256}  /tmp/xorg-server.tar.xz" | sha256sum --check && \
+    tar xJf /tmp/xorg-server.tar.xz -C /tmp && \
+    cd /tmp/xorg-server-${XORG_SERVER_VERSION} && \
     meson setup build \
       --prefix=/usr/local \
       -Dxvfb=true \
@@ -92,7 +96,7 @@ RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "https://gitlab.free
       -Ddefault_font_path=/usr/share/fonts && \
     ninja -C build && \
     ninja -C build install && \
-    rm -rf /tmp/xorg-server* /tmp/xserver-xorg-server*
+    rm -rf /tmp/xorg-server*
 
 # Build fluxbox (window manager — built without imlib2, theme images not needed)
 ARG FLUXBOX_VERSION=1.3.7

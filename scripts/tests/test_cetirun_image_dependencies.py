@@ -547,6 +547,98 @@ npm() {
                 result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
+    def test_desktop_xorg_server_download_uses_release_archive_and_mirror_fallback(self):
+        content = (CHART / "Dockerfile.desktop").read_text()
+        self.assertNotIn("gitlab.freedesktop.org/xorg/xserver", content)
+        match = re.search(
+            r"^RUN (.*xorg-server-\$\{XORG_SERVER_VERSION\}\.tar\.xz.*)$",
+            content.replace("\\\n", ""),
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match)
+        command = match[1]
+        primary = "https://xorg.freedesktop.org/archive/individual/xserver/xorg-server-${XORG_SERVER_VERSION}.tar.xz"
+        fallback = "https://sources.buildroot.net/xserver_xorg-server/xorg-server-${XORG_SERVER_VERSION}.tar.xz"
+        self.assertIn(primary, command)
+        self.assertIn(fallback, command)
+        self.assertLess(command.index(primary), command.index(fallback))
+
+        fetch_and_extract = command.split(" &&     cd /tmp/xorg-server-", 1)[0]
+        self.assertIn("sha256sum --check", fetch_and_extract)
+        self.assertIn("tar xJf /tmp/xorg-server.tar.xz -C /tmp", fetch_and_extract)
+
+        for mode in ("primary", "fallback", "checksum", "both-fail"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                archive = root / "fixture.tar.xz"
+                marker = b"project('xserver')\n"
+                with tarfile.open(archive, "w:xz") as stream:
+                    entry = tarfile.TarInfo("xorg-server-21.1.23/meson.build")
+                    entry.size = len(marker)
+                    stream.addfile(entry, io.BytesIO(marker))
+                binaries = root / "bin"
+                binaries.mkdir()
+                calls = root / "curl.calls"
+                curl = binaries / "curl"
+                curl.write_text(
+                    "#!/bin/sh\n"
+                    'out=""\n'
+                    'url=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+                    '  case "$1" in https://*) url="$1" ;; esac\n'
+                    '  shift\n'
+                    'done\n'
+                    'printf "%s\\n" "$url" >> "$CURL_CALLS"\n'
+                    'case "$MODE:$url" in\n'
+                    '  primary:https://xorg.freedesktop.org/*) cp "$SOURCE_ARCHIVE" "$out"; exit 0 ;;\n'
+                    '  checksum:https://xorg.freedesktop.org/*) cp "$SOURCE_ARCHIVE" "$out"; exit 0 ;;\n'
+                    '  fallback:https://sources.buildroot.net/*) cp "$SOURCE_ARCHIVE" "$out"; exit 0 ;;\n'
+                    '  *) exit 22 ;;\n'
+                    'esac\n'
+                )
+                curl.chmod(0o755)
+                work = root / "tmp"
+                work.mkdir()
+                rendered = fetch_and_extract.replace("/tmp/xorg-server.tar.xz", str(work / "xorg-server.tar.xz")).replace(
+                    "-C /tmp", f"-C {work}"
+                )
+                result = subprocess.run(
+                    ["sh", "-c", rendered],
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    env={
+                        **os.environ,
+                        "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
+                        "MODE": mode,
+                        "CURL_CALLS": str(calls),
+                        "SOURCE_ARCHIVE": str(archive),
+                        "XORG_SERVER_VERSION": "21.1.23",
+                        "XORG_SERVER_SHA256": (
+                            "0" * 64 if mode == "checksum" else hashlib.sha256(archive.read_bytes()).hexdigest()
+                        ),
+                    },
+                )
+                urls = calls.read_text().splitlines()
+                if mode == "primary":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(urls, [primary.replace("${XORG_SERVER_VERSION}", "21.1.23")])
+                    self.assertEqual((work / "xorg-server-21.1.23/meson.build").read_bytes(), marker)
+                elif mode == "fallback":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        urls,
+                        [
+                            primary.replace("${XORG_SERVER_VERSION}", "21.1.23"),
+                            fallback.replace("${XORG_SERVER_VERSION}", "21.1.23"),
+                        ],
+                    )
+                    self.assertEqual((work / "xorg-server-21.1.23/meson.build").read_bytes(), marker)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((work / "xorg-server-21.1.23").exists())
+
     def test_runtime_build_receives_the_configured_python_index(self):
         index = "https://packages.example.invalid/simple/"
         arguments = self._docker_build_arguments(
