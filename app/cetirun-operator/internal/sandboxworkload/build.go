@@ -278,6 +278,9 @@ func validateControls(input Input) error {
 	}
 	mounted := map[string]bool{}
 	var paths []string
+	if custom := input.CustomAgent; custom != nil && custom.ContextMountPath != "" {
+		paths = append(paths, custom.ContextMountPath)
+	}
 	for _, mount := range c.VolumeMounts {
 		if !volumes[mount.Name] || mounted[mount.Name] || !mount.ReadOnly || mount.SubPath != "" || mount.SubPathExpr != "" ||
 			mount.MountPropagation != nil || !path.IsAbs(mount.MountPath) || path.Clean(mount.MountPath) != mount.MountPath {

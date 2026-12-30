@@ -3,10 +3,14 @@
 
 package runtimebindings
 
-import corev1 "k8s.io/api/core/v1"
+import (
+	"cmp"
 
-func ContextMount(home string) corev1.VolumeMount {
-	return corev1.VolumeMount{Name: "context-view", MountPath: home + "/.agents", SubPath: "current", ReadOnly: true}
+	corev1 "k8s.io/api/core/v1"
+)
+
+func ContextMount(home, mountPath string) corev1.VolumeMount {
+	return corev1.VolumeMount{Name: "context-view", MountPath: cmp.Or(mountPath, home+"/.agents"), SubPath: "current", ReadOnly: true}
 }
 
 func ContextVolume() corev1.Volume {

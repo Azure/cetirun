@@ -251,6 +251,17 @@ describe("OverviewSection", () => {
     expect(screen.queryByText(/Configuration saved|waiting for the runtime/i)).toBeNull();
   });
 
+  it("clears a Custom context mount path without changing the image or port", () => {
+    const agent = { type: "custom" as const, image: approvedImage, port: 8080, contextMountPath: "/opt/example/context" };
+    renderInRouter(<OverviewSection instance={{ ...baseInstance, agent }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit Agent" }));
+    const path = screen.getByLabelText(/Context mount path/);
+    expect(path).toHaveValue(agent.contextMountPath);
+    fireEvent.change(path, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    expect(mockUpdate).toHaveBeenCalledWith({ uid: "test-agent-uid", resourceVersion: "7", agent: { contextMountPath: null } }, expect.anything());
+  });
+
   it("clears a Custom HTTP port without changing the image or image user", () => {
     const instance = { ...baseInstance, agent: { type: "custom" as const, image: "registry.example.com/assistant:1", username: "assistant", port: 8080 }, gatewayToken: undefined };
     renderInRouter(<OverviewSection instance={instance} />);

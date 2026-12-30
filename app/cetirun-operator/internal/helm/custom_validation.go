@@ -509,6 +509,9 @@ func (p *PreparedRelease) validateCustomObject(obj map[string]any, kind, name st
 				corev1.EnvVar{Name: "CETIRUN_WEB_BASE_PATH", Value: "/ui/" + b.AgentName + "/"},
 				corev1.EnvVar{Name: "CETIRUN_WEB_INSTANCE", Value: b.AgentUID})
 		}
+		if p.Agent.ContextMountPath != "" {
+			env = append(env, corev1.EnvVar{Name: customharness.ContextRootEnvironment, Value: p.Agent.ContextMountPath})
+		}
 		if b.Memory != nil {
 			env = append(env, memoryEnvironment(p.Agent.HomeDir)...)
 		}

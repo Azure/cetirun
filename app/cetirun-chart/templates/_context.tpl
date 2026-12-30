@@ -13,7 +13,23 @@ Licensed under the MIT License.
 {{- else -}}/home/vibe{{- end -}}
 {{- end -}}
 
+{{- define "cetirun.context.root" -}}
+{{- $root := printf "%s/.agents" (include "cetirun.context.home" .) -}}
+{{- if eq (include "cetirun.agent.type" .) "custom" -}}
+{{- $root = .Values.runtime.agent.contextMountPath | default $root -}}
+{{- end -}}
+{{- $root -}}
+{{- end -}}
+
 {{- define "cetirun.context.validate" -}}
+{{- if eq (include "cetirun.agent.type" .) "custom" -}}
+{{- if hasKey .Values.runtime.agent "contextMountPath" -}}
+{{- $path := .Values.runtime.agent.contextMountPath -}}
+{{- if or (not (kindIs "string" $path)) (gt (len $path) 256) (not (regexMatch "^/opt/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$" $path)) (eq $path "/opt/cetirun-memory") (hasPrefix "/opt/cetirun-memory/" $path) -}}
+{{- fail "contextMountPath must be a dedicated directory under /opt outside /opt/cetirun-memory" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $marketplaceSubPath := .Values.skills.subPath -}}
 {{- $marketplaceSelection := (.Values.skills.marketplace | default dict).selectionDigest -}}
 {{- if or $marketplaceSubPath $marketplaceSelection -}}
@@ -25,7 +41,7 @@ Licensed under the MIT License.
 {{- end -}}
 {{- /* The copied release lives in the context view, which only a reconciled
    Sandbox sizes for it. Native Agents mount it at skills.mountPath, and
-   Custom Agents read it in .agents/skills. */ -}}
+   Custom Agents read it under the managed context root. */ -}}
 {{- if not (and .Values.sandboxWorkload .Values.sandboxWorkload.reconciled) -}}
 {{- fail "Skill Marketplace skills require a reconciled Sandbox workload" -}}
 {{- end -}}
@@ -37,7 +53,7 @@ Licensed under the MIT License.
 {{- end -}}
 {{- end -}}
 {{- if include "cetirun.context.enabled" . -}}
-{{- $root := printf "%s/.agents" (include "cetirun.context.home" .) -}}
+{{- $root := include "cetirun.context.root" . -}}
 {{- if and .Values.skills.shared (ne .Values.skills.mountPath (printf "%s/skills" $root)) -}}
 {{- $alias := .Values.skills.mountPath -}}
 {{- if or (not (hasPrefix "/" $alias)) (ne $alias (clean $alias)) (eq $alias "/") -}}{{- fail "skills.mountPath must be a clean absolute path" -}}{{- end -}}
@@ -126,10 +142,10 @@ Licensed under the MIT License.
   readOnly: true
 {{- else }}
 - name: context-view
-  mountPath: {{ printf "%s/.agents" (include "cetirun.context.home" .) | quote }}
+  mountPath: {{ include "cetirun.context.root" . | quote }}
   subPath: current
   readOnly: true
-{{- if and .Values.skills.shared (ne .Values.skills.mountPath (printf "%s/.agents/skills" (include "cetirun.context.home" .))) }}
+{{- if and .Values.skills.shared (not .Values.runtime.agent.contextMountPath) (ne .Values.skills.mountPath (printf "%s/skills" (include "cetirun.context.root" .))) }}
 - name: context-view
   mountPath: {{ .Values.skills.mountPath | quote }}
   subPath: current/skills

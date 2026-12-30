@@ -87,6 +87,28 @@ describe("CreateForm", () => {
     expect(JSON.parse(JSON.stringify(mockMutate.mock.calls[0][0]))).toEqual({ instanceName: "research", agent: { type: "custom", image, username: "vibe" } });
   });
 
+  it("sends a separate context path only for a Custom image", async () => {
+    mockFeatures.data.allowedAgentTypes = ["hermes", "custom"];
+    const user = userEvent.setup();
+    renderWithQuery(<CreateForm />);
+    await user.type(screen.getByRole("textbox", { name: "Agent Name" }), "research");
+    const type = screen.getByRole("combobox", { name: "Agent Type" });
+    await user.selectOptions(type, "custom");
+    fireEvent.change(screen.getByLabelText(/Agent Image/), { target: { value: approvedImage } });
+    const path = screen.getByLabelText(/Context mount path/);
+    const submit = screen.getByRole("button", { name: "Create Agent" });
+    fireEvent.change(path, { target: { value: "/opt/cetirun-memory/skills" } });
+    await user.click(submit);
+    expect(mockMutate).not.toHaveBeenCalled();
+    fireEvent.change(path, { target: { value: "/opt/example/context" } });
+    await user.click(submit);
+    expect(mockMutate.mock.calls[0][0].agent.contextMountPath).toBe("/opt/example/context");
+    await user.selectOptions(type, "hermes");
+    expect(screen.queryByLabelText(/Context mount path/)).toBeNull();
+    await user.click(submit);
+    expect(mockMutate.mock.calls[1][0].agent).not.toHaveProperty("contextMountPath");
+  });
+
   it("validates the Custom HTTP port before submitting", async () => {
     mockFeatures.data.allowedAgentTypes = ["custom"];
     const user = userEvent.setup();

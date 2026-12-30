@@ -54,6 +54,7 @@ export interface AdminUpdateInstanceRequest extends InstanceVersion {
     image?: string | null;
     port?: number | null;
     webUI?: boolean | null;
+    contextMountPath?: string | null;
   };
 }
 

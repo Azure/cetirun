@@ -9,7 +9,15 @@ import (
 	cetirunv1alpha1 "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents/builtin"
+	"k8s.io/utils/ptr"
 )
+
+func resolveCustomAgent(agent cetirunv1alpha1.HarnessSpec) (agents.ResolvedAgent, error) {
+	return agents.ResolveCustom(agents.Request{
+		Type: string(agent.Type), Image: ptr.Deref(agent.Image, ""), Username: ptr.Deref(agent.Username, ""),
+		Port: agent.Port, WebUI: agent.WebUI, ContextMountPath: agent.ContextMountPath,
+	})
+}
 
 // validateAgentRuntime prevents the existing chart path from ignoring fields
 // whose runtime adapters have not been implemented yet.
@@ -24,15 +32,11 @@ func validateAgentRuntime(agent cetirunv1alpha1.HarnessSpec) error {
 		return fmt.Errorf("spec.agent.image must not be empty")
 	}
 	if agent.Type == cetirunv1alpha1.AgentTypeCustom {
-		request := agents.Request{Type: "custom", Port: agent.Port, WebUI: agent.WebUI}
-		if agent.Image != nil {
-			request.Image = *agent.Image
-		}
-		if agent.Username != nil {
-			request.Username = *agent.Username
-		}
-		_, err := agents.ResolveCustom(request)
+		_, err := resolveCustomAgent(agent)
 		return err
+	}
+	if agent.ContextMountPath != "" {
+		return fmt.Errorf("spec.agent.contextMountPath requires a custom agent")
 	}
 	if agent.WebUI {
 		return fmt.Errorf("spec.agent.webUI requires a custom agent")

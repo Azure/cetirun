@@ -61,6 +61,16 @@ spec:
               agent:
                 description: Agent is the required per-instance Agent configuration.
                 properties:
+                  contextMountPath:
+                    description: |-
+                      ContextMountPath moves the read-only AGENTS.md and skills directory
+                      together for a Custom image. Omit it to keep the $HOME/.agents mount.
+                    maxLength: 256
+                    pattern: ^/opt/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: contextMountPath must be outside /opt/cetirun-memory
+                      rule: self != '/opt/cetirun-memory' && !self.startsWith('/opt/cetirun-memory/')
                   image:
                     description: |-
                       Image is an OCI image reference. Required for custom agents; built-in
@@ -142,6 +152,9 @@ spec:
                 - fieldPath: .port
                   message: webUI requires port
                   rule: '!self.webUI || has(self.port)'
+                - fieldPath: .contextMountPath
+                  message: contextMountPath is supported only for custom agents
+                  rule: '!has(self.contextMountPath) || self.type == ''custom'''
               agentIdentity:
                 description: |-
                   AgentIdentity enables the Microsoft Entra Agent Identity integration for

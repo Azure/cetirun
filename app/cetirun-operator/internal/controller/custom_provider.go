@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -247,7 +248,13 @@ func (p *KubernetesCustomBindings) Resolve(ctx context.Context, instance *api.Ag
 	data := map[string]string{}
 	for key, path := range files {
 		data[key] = p.config.Context[path]
-		if path == "AGENTS.md" && team != nil {
+		if path != "AGENTS.md" {
+			continue
+		}
+		// Resolve only the platform's context reference, before appending Team text.
+		root := cmp.Or(instance.Spec.Agent.ContextMountPath, "$HOME/.agents")
+		data[key] = strings.ReplaceAll(data[key], "$CETIRUN_CONTEXT_ROOT", root)
+		if team != nil {
 			data[key] += "\n\n## Team context\n" + team.Spec.MemberContext.Role + "\n" +
 				strings.Join(team.Spec.MemberContext.Description, "\n")
 		}

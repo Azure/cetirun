@@ -51,9 +51,8 @@ export async function loadAssets(root) {
   return { root, manifest, canonical };
 }
 
-export async function loadAgentContext(home) {
-  const directory = path.join(home, ".agents");
-  if (!(await lstat(directory)).isDirectory()) throw new Error("AgentContextUnavailable");
+export async function loadAgentContext(home, directory = path.join(home, ".agents")) {
+  if (!path.isAbsolute(directory) || !(await lstat(directory)).isDirectory()) throw new Error("AgentContextUnavailable");
   const file = path.join(directory, "AGENTS.md");
   const info = await lstat(file);
   if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 32768) throw new Error("AgentContextUnavailable");
@@ -98,7 +97,7 @@ export async function createMemoryBridge(env = process.env, options = {}) {
   if (!options.assets && root !== "/opt/cetirun-memory") throw new Error("MemoryBindingInvalid");
   if (!env.HOME || env.CETIRUN_MEMORY_ROOT !== path.join(env.HOME, ".cetirun/memory")) throw new Error("MemoryBindingInvalid");
   const verified = options.assets ?? await loadAssets(root);
-  const assets = { ...verified, canonical: await loadAgentContext(env.HOME) };
+  const assets = { ...verified, canonical: await loadAgentContext(env.HOME, env.CETIRUN_CONTEXT_ROOT) };
   const call = options.invoke ?? invoke;
   return {
     assets,

@@ -50,6 +50,7 @@ spec:
 | `image` | Necessary for Custom. Use the exact `<repository>@sha256:<digest>` reference that a platform administrator lists in the Operator's `customRuntime.approvedImages`. The Operator compares the two strings exactly, so it never approves a tag reference. Built-ins use a pinned platform default or a qualified override. After the value is set, it cannot be cleared. |
 | `registrySecretRef` | An optional reference to a Portal-managed source Secret. The reference contains only `name`. |
 | `username` | A non-root user that exists in the image. The default is `vibe`, and HOME is at `/home/<username>`. It is immutable. |
+| `contextMountPath` | Optional for Custom only. Moves the read-only instructions and skills together to a directory under `/opt`. The default is `$HOME/.agents`. See [Custom context directory](#custom-context-directory). |
 | `port` | HTTP port, 1–65535. When `webUI` is true, Custom serves its Web UI on this port. Otherwise, Custom serves the Chat API. If the port is omitted, the Agent is headless. Built-ins keep qualified native defaults. Platform desktop and terminal access are independent of this field. |
 | `webUI` | Boolean, default false. When it is true, Custom must set `port` and serve a browser application on that port instead of the Chat API. The application is published at `/ui/<instance>/` through platform authentication. |
 
@@ -196,8 +197,8 @@ accepts Kubernetes' copied region/zone labels only when they match a fresh read
 of the assigned Node. This rule applies to terminal CONNECT and ordinary Pod
 updates. Other labels and template inputs still must match exactly.
 
-Custom receives an immutable, Agent-owned `AGENTS.md` snapshot and a read-only
-`$HOME/.agents` view. Optional Memory/shared skills compose into that view. They
+Custom receives an immutable, Agent-owned `AGENTS.md` snapshot in its read-only
+[context directory](#custom-context-directory). Optional Memory and shared skills go there too. They
 do not change the native entrypoint or replace user files that the Agent
 keeps. The controller-only `custom-runtime` authentication Secret is
 identity-pinned, but it is not mounted into the Custom workload.
@@ -331,18 +332,16 @@ supports this path and discovers models through the AI Gateway. Portal Chat
 still gets its model choices from the Agent, not directly from the AI Gateway
 catalog.
 
-The approved context snapshot is mounted read-only at `$HOME/.agents`. This view
-contains, for example, `skills/cetirun-memory/SKILL.md` and the canonical
-`AGENTS.md`. An image directory with the same name cannot make that view
-writable. Private memory stays elsewhere in the HOME of the Agent. The initial
-snapshot format is an immutable ConfigMap that sets an explicit path for each
-key. It is not a package installer or skill marketplace.
+The Operator stores the approved context in an immutable ConfigMap with
+an explicit path for each key. The main container reads `AGENTS.md` and
+`skills/cetirun-memory/SKILL.md` from the read-only view at `$HOME/.agents`
+by default. Private memory stays in a separate directory on the HOME volume.
 
 With platform `skills.shared` or Team `skillStorage`, Custom uses the same Blob
 CSI PV/PVC templates as the built-in agent types. Init reads its claim but does
 not write to it. Init combines its skills with the approved ConfigMap in a
 temporary volume for each Pod. The Agent receives only the completed, read-only
-view at `$HOME/.agents`. Shared skills cannot replace canonical skills such as
+view in its [context directory](#custom-context-directory). Shared skills cannot replace canonical skills such as
 `cetirun-memory`. The copy does not change the user's HOME.
 
 The view is rebuilt when a new Pod starts, not when shared files change.
@@ -490,12 +489,53 @@ is disabled, OpenClaw and Hermes keep the read-only shared skills mount at
 `skills.mountPath`. Updates of the shared skills appear there without a new
 context snapshot.
 
+### Custom context directory
+
+By default, the main container of a Custom Agent mounts the whole managed
+context read-only at `$HOME/.agents`, even when the Team selects no skills.
+The mount hides existing files on the HOME volume.
+
+If an installer needs to write to `$HOME/.agents`, use **Context mount path**
+in the Portal or set `spec.agent.contextMountPath`. For example, this Agent
+fragment keeps personal skills and backups on the same writable HOME volume.
+
+```yaml
+spec:
+  agent:
+    type: custom
+    image: registry.example.com/team/agent@sha256:<digest>
+    contextMountPath: /opt/example/context
+```
+
+Use an approved image that reads `CETIRUN_CONTEXT_ROOT`. Keep the default
+directory for images that read only `$HOME/.agents`, including the Pi,
+VS Code Server, and Coding Agents examples.
+
+Choose a dedicated directory under `/opt` outside `/opt/cetirun-memory`.
+The mount hides any image files at that path. The pinned agent chart must declare
+`cetirun.microsoft.com/custom-context-mount-path: v1`. If it does not,
+[upgrade the chart](../operations/agent-lifecycle.md#pin-and-update-a-chart)
+before you select a directory.
+
+With this setting, CetiRun sets `CETIRUN_CONTEXT_ROOT` to the selected path.
+The image must read `AGENTS.md` and discover `skills/` there. It must keep
+personal instructions separate and report name conflicts without replacing
+personal files. CetiRun does not create links or redirect installers.
+The JavaScript Memory adapter reads the managed instructions from this path.
+If they are missing, the adapter fails to initialize. If you override
+`memoryContext.image`, use a version that supports `CETIRUN_CONTEXT_ROOT`.
+
+The setting applies with or without a Sandbox. A path change replaces the
+running Pod and reuses its HOME volume. To restore the default, clear the
+field. The original mount hides the personal files again and leaves them
+on disk. With the default layout, CetiRun omits `CETIRUN_CONTEXT_ROOT`.
+
 ### Common initialization and discovery
 
 The `memory-assets` init container installs the helper, adapters and source
 instructions into an `emptyDir`, mounted read-only at `/opt/cetirun-memory`.
 The HOME initializer uses the Agent's own image to prepare its managed
-instructions. Custom receives a composed context view:
+instructions. A Custom Agent with the default directory receives this view.
 
 ```text
 $HOME/.agents/AGENTS.md
@@ -504,19 +544,18 @@ $HOME/.agents/skills/cetirun-memory/references/requests.md
 $HOME/.agents/skills/<shared-skill>/...
 ```
 
-For Custom, the composer builds one complete view and mounts it read-only at
-`$HOME/.agents`. During init, it reads shared skills from a separate read-only
+For Custom, the composer builds one complete view at the selected
+[context directory](#custom-context-directory). During init, it reads shared skills from a separate read-only
 source mount. The main container never mounts the shared PVC over
 `.agents/skills`. A shared `cetirun-memory` directory or another collision with
 canonical skills fails initialization and does not replace a platform skill.
 For a Team of the [Skill Marketplace](../operations/skill-marketplace.md),
 the source mount is the subtree of the Team. Init waits for the release of the
-Team's selection and copies only its skills into `.agents/skills`.
+Team's selection and copies only its skills into the `skills` directory of the view.
 
 The sources and the PVC's `.agents` files that already exist are preserved.
-This does not change how shared storage is provisioned. For Custom, a
-non-default `skills.mountPath` also exposes a read-only alias of the composed
-skills view. It is not a second source over the canonical path.
+The Operator selects the Custom mount from `spec.agent.contextMountPath`.
+The shared storage setting `skills.mountPath` does not move this mount.
 
 The composed view is stable for the Pod's lifetime and is rebuilt for a new Pod.
 Publish shared content before a replacement. A copy of a shared source that
@@ -814,7 +853,7 @@ details.
 | Security | The main container and the HOME initializer run with `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, all capabilities dropped, and the `RuntimeDefault` seccomp profile. Images that need setuid programs, for example `sudo`, do not work. |
 | Root filesystem | Read-only. Without a Sandbox, this is fixed. In a Sandbox, the Agent Policy setting `security.readOnlyRootFilesystem` controls it, and its default is `true`. Do not write to `/etc`, `/var`, `/opt`, or other image paths. |
 | Writable paths | `$HOME`, which is the retained HOME volume, and `/tmp`, which is an `emptyDir`. In a Sandbox, the scratch limit of the Sandbox applies to `/tmp`. |
-| Read-only paths | `$HOME/.agents`, which holds `AGENTS.md` and the approved skills, and `/opt/cetirun-memory` when Memory is enabled. |
+| Read-only paths | The [context directory](#custom-context-directory) with `AGENTS.md` and the approved skills, and `/opt/cetirun-memory` when Memory is enabled. |
 | Kubernetes identity | Without a Sandbox, the Pod does not mount a ServiceAccount token, and its volume group is the Operator's `customRuntime.fsGroup` (`1024` by default). |
 | Ports and routes | With `port`, the image serves the [Chat](#chat) routes, or the [Web UI](#custom-web-ui) when `webUI` is `true`. Without `port`, the Agent is headless. |
 | Probes | `GET /healthz` on the HTTP port for startup and readiness. Startup runs every 5 seconds and allows 60 failures, so the image must be ready in about 300 seconds. Readiness runs every 10 seconds. In a Sandbox, the timeout of each probe is 3 seconds. Without a Sandbox, it is the Kubernetes default of 1 second. There is no liveness probe, so the platform does not restart a process that hangs. A headless Agent has no HTTP probes. |
@@ -841,9 +880,9 @@ If a necessary tool is not available, initialization fails. The platform does
 not install the tool or elevate privileges. Custom does not have to supply
 Python, jq, npm, kubectl or a platform-specific hook.
 
-The Custom image contract reserves `$HOME/.agents/skills` for read-only
-approved skills. `cetirun-memory` and the canonical `$HOME/.agents/AGENTS.md`
-are necessary, independently of Team selection. Images load them through native
+The Custom image reads approved skills from the `skills` directory of the
+managed context. Team selection does not control the platform instructions
+in `AGENTS.md` or the platform skill `cetirun-memory`. Images load them through native
 discovery or prompt/bootstrap adaptation. Private memory and native sessions
 stay local to the Agent. The built-in skill locations that already exist are
 described in [Configuration and skills](../concepts/configuration.md).
@@ -1113,6 +1152,8 @@ automatically.
 
 An omitted field leaves its value unchanged. `agent.port: null` removes a
 Custom HTTP endpoint or restores a built-in version's qualified default.
+For Custom, `agent.contextMountPath: null` restores the read-only mount at
+`$HOME/.agents`.
 `agent.type` and the effective `agent.username` cannot change. A pinned image
 cannot be cleared. Owners can edit the Custom image in Portal or PATCH
 `agent.image`.

@@ -125,7 +125,7 @@ func TestAdminAgentAuditRecordsFieldsWithoutValues(t *testing.T) {
 		api.HandleChange("DELETE /api/v1/admin/instances/{name}", AgentChange("admin.agent.delete", NameFromPath), h.DeleteInstance)
 	})
 	w := serveAudited(server, http.MethodPatch, "/api/v1/admin/instances/alice",
-		`{"uid":"foreign-agent-uid","resourceVersion":"7","displayName":"Synthetic audit display","agent":{"image":"`+managementImage+`","port":43210}}`)
+		`{"uid":"foreign-agent-uid","resourceVersion":"7","displayName":"Synthetic audit display","agent":{"image":"`+managementImage+`","port":43210,"contextMountPath":"/opt/example/context"}}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -133,10 +133,14 @@ func TestAdminAgentAuditRecordsFieldsWithoutValues(t *testing.T) {
 	if record.Actor.Alias != "administrator" || !record.Actor.Admin || record.Action != "admin.agent.update" ||
 		record.Route != "PATCH /api/v1/admin/instances/{name}" || record.Target.Name != "alice" || record.Target.UID != "foreign-agent-uid" ||
 		record.Status != http.StatusOK || record.Outcome != "succeeded" ||
-		!reflect.DeepEqual(record.Fields, []string{"agent.image", "agent.port", "displayName"}) {
+		!reflect.DeepEqual(record.Fields, []string{"agent.contextMountPath", "agent.image", "agent.port", "displayName"}) {
 		t.Fatalf("unexpected audit record: %s", record.raw)
 	}
-	for _, value := range []string{"Synthetic audit display", managementImage, "43210", "admin-subject"} {
+	var updated AdminInstanceDetail
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || updated.Agent.ContextMountPath != "/opt/example/context" {
+		t.Fatal("admin update did not return the new context path:", err)
+	}
+	for _, value := range []string{"Synthetic audit display", managementImage, "43210", "admin-subject", "/opt/example/context"} {
 		if strings.Contains(logs.String(), value) {
 			t.Fatalf("audit log included a configuration value: %s", value)
 		}
@@ -224,6 +228,7 @@ func TestAdminAgentUpdateValidatesRuntimeSpecificFieldsAndRequestShape(t *testin
 		}, `{"agent":{"webUI":true}}`, http.StatusOK},
 		{"builtin web UI true rejected", func(*api.Agent) {}, `{"agent":{"webUI":true}}`, http.StatusBadRequest},
 		{"builtin web UI false rejected", func(*api.Agent) {}, `{"agent":{"webUI":false}}`, http.StatusBadRequest},
+		{"builtin context rejected", func(*api.Agent) {}, `{"agent":{"contextMountPath":"/opt/context"}}`, http.StatusBadRequest},
 		{"invalid Custom port", func(instance *api.Agent) { instance.Spec.Agent.Type = api.AgentTypeCustom }, `{"agent":{"port":0}}`, http.StatusBadRequest},
 		{"pinned image cannot clear", func(*api.Agent) {}, `{"agent":{"image":null}}`, http.StatusBadRequest},
 		{"null top level field", func(*api.Agent) {}, `{"displayName":null}`, http.StatusBadRequest},

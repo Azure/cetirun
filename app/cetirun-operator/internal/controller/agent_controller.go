@@ -1048,11 +1048,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 				// Nothing is installed, held or stopped while waiting for it.
 				return r.waitForSkillsClaim(ctx, instance, err)
 			}
-			if stderrors.Is(err, helm.ErrCustomSkillMarketplaceUnsupported) {
-				// An earlier Agent chart cannot give the Agent its Team's
-				// skills. Refuse the configuration with this reason, as for a
-				// built-in Agent, instead of a hold that blocks its key. The
-				// refusal itself changes no workload.
+			if stderrors.Is(err, helm.ErrCustomSkillMarketplaceUnsupported) || stderrors.Is(err, helm.ErrCustomContextMountUnsupported) {
+				// A chart upgrade is required. Reject the configuration without
+				// stopping the existing workload or blocking its key.
 				return r.rejectAgentConfig(ctx, instance, err)
 			}
 			return r.reconciledSandboxFailure(ctx, instance, err)

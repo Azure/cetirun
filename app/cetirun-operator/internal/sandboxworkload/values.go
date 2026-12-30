@@ -301,6 +301,9 @@ func (b *Bundle) Apply(values map[string]any) (map[string]any, error) {
 			"ports":       customPortValues(custom.Ports),
 			"http":        customHTTPValues(custom.HTTP),
 		}
+		if custom.ContextMountPath != "" {
+			overlay["runtime"].(map[string]any)["agent"].(map[string]any)["contextMountPath"] = custom.ContextMountPath
+		}
 		if secret := b.input.ImagePullSecret; secret != nil {
 			overlay["runtime"].(map[string]any)["imagePullSecrets"] = []any{map[string]any{"name": secret.Name}}
 		}

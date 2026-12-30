@@ -305,7 +305,7 @@ func TestGeneratedAgentSchema(t *testing.T) {
 	if webUI.Type != "boolean" || webUI.Default == nil || string(webUI.Default.Raw) != "false" || len(webUI.Properties) != 0 {
 		t.Fatal("webUI must be a boolean defaulting to false, without a second port")
 	}
-	fields := []string{"type", "image", "registrySecretRef", "username", "port", "webUI"}
+	fields := []string{"type", "image", "registrySecretRef", "username", "port", "webUI", "contextMountPath"}
 	if len(agent.Properties) != len(fields) {
 		t.Fatalf("unexpected public agent fields: %v", agent.Properties)
 	}

@@ -269,10 +269,10 @@ appear in this mount without a restart. The platform Memory skill comes from
 `/opt/cetirun-memory/skills`, and `$HOME/.agents/skills` stays a writable
 personal directory.
 
-A Custom Agent instead receives one read-only view at `$HOME/.agents`. Runtime
-init combines the skills of the shared claim with the Memory skill in
-`$HOME/.agents/skills`, and it rebuilds the view for each new Pod. A
-non-default `skills.mountPath` adds an alias of that view. Refer to
+A Custom Agent receives a read-only copy of the shared and platform skills
+at `$HOME/.agents/skills` by default. Init rebuilds it for each new Pod.
+To keep `$HOME/.agents` writable, select a
+[separate context directory](../reference/agent-harness.md#custom-context-directory). See
 [Skill sources of an Agent](skill-marketplace.md#skill-sources-of-an-agent).
 
 ### Publish shared material

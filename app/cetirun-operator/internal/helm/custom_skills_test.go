@@ -4,8 +4,10 @@
 package helm
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,6 +20,84 @@ func sharedSkillValues() map[string]any {
 		"shared": true, "resourceGroup": "test-group", "storageAccount": "testskills",
 		"containerName": "approved-skills", "storageClassName": "azureblob-nfs-premium",
 		"storageSize": "100Gi", "protocol": "nfs", "npm": []any{},
+	}
+}
+
+func assertCustomContext(t *testing.T, pod corev1.PodSpec, root string, composed bool) {
+	t.Helper()
+	main := pod.Containers[0]
+	want := corev1.VolumeMount{Name: "context", MountPath: root, ReadOnly: true}
+	if composed {
+		want.Name, want.SubPath = "context-view", "current"
+	}
+	if !slices.ContainsFunc(main.VolumeMounts, func(m corev1.VolumeMount) bool { return reflect.DeepEqual(m, want) }) {
+		t.Fatalf("missing read-only context at %s in %+v", root, main.VolumeMounts)
+	}
+	for _, mount := range main.VolumeMounts {
+		if strings.HasPrefix(mount.MountPath, "/home/worker/") || mount.Name == "shared-skills" {
+			t.Fatalf("unexpected HOME overlay or shared source: %+v", mount)
+		}
+	}
+	init := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "init-home-data" })
+	if init < 0 {
+		t.Fatal("no HOME initializer")
+	}
+	for _, c := range []corev1.Container{main, pod.InitContainers[init]} {
+		if !slices.Contains(c.Env, corev1.EnvVar{Name: "CETIRUN_CONTEXT_ROOT", Value: root}) {
+			t.Fatalf("%s did not receive the approved context path", c.Name)
+		}
+	}
+}
+
+func TestCustomContextMountPath(t *testing.T) {
+	const root = "/opt/example/context"
+	for _, shared := range []bool{false, true} {
+		for _, memory := range []bool{false, true} {
+			t.Run(fmt.Sprintf("shared=%t/memory=%t", shared, memory), func(t *testing.T) {
+				input := customInput(nil)
+				input["memoryOptions"] = MemoryOptions{Enabled: memory}
+				if shared {
+					input["skills"] = sharedSkillValues()
+				}
+				legacy, err := PrepareChart(testChart(t), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				object(input["agentRequest"])["contextMountPath"] = root
+				p, err := PrepareChart(testChart(t), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				objects := platformRender(t, p, chartutil.DefaultCapabilities)
+				var pod corev1.PodSpec
+				if err := decodeObject(object(object(object(objects["StatefulSet"]["spec"])["template"])["spec"]), &pod); err != nil {
+					t.Fatal(err)
+				}
+				assertCustomContext(t, pod, root, shared || memory)
+				if legacy.WorkloadHash == p.WorkloadHash {
+					t.Fatal("a context move must replace the Pod")
+				}
+			})
+		}
+	}
+}
+
+func TestCustomContextMountRequiresSupportedChartAndDedicatedPath(t *testing.T) {
+	earlier := testChart(t)
+	delete(earlier.Metadata.Annotations, "cetirun.microsoft.com/custom-context-mount-path")
+	if _, err := PrepareChart(earlier, customInput(nil)); err != nil {
+		t.Fatal("unconfigured Custom Agent must still start on its pinned chart:", err)
+	}
+	input := customInput(nil)
+	object(input["agentRequest"])["contextMountPath"] = "/opt/cetirun-context"
+	if _, err := PrepareChart(earlier, input); !errors.Is(err, ErrCustomContextMountUnsupported) {
+		t.Fatal("earlier chart silently ignored the selected mount:", err)
+	}
+	for _, path := range []string{"relative", "/opt", "/opt/app/..", "/opt/app//skills", "/opt/app/", "/opt/cetirun-memory", "/opt/cetirun-memory/bin", "/home/worker/.agents", "/etc/cetirun"} {
+		object(input["agentRequest"])["contextMountPath"] = path
+		if _, err := PrepareChart(testChart(t), input); err == nil {
+			t.Errorf("accepted conflicting context mount %q", path)
+		}
 	}
 }
 

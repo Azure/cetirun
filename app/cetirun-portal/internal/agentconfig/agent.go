@@ -43,15 +43,16 @@ func Value[T any](value T) Field[T] { return Field[T]{Set: true, Value: value} }
 
 // Input deliberately excludes platform-owned Registry references.
 type Input struct {
-	Type     Field[api.AgentType] `json:"type,omitzero"`
-	Image    Field[string]        `json:"image,omitzero"`
-	Username Field[string]        `json:"username,omitzero"`
-	Port     Field[int32]         `json:"port,omitzero"`
-	WebUI    Field[bool]          `json:"webUI,omitzero"`
+	Type             Field[api.AgentType] `json:"type,omitzero"`
+	Image            Field[string]        `json:"image,omitzero"`
+	Username         Field[string]        `json:"username,omitzero"`
+	Port             Field[int32]         `json:"port,omitzero"`
+	WebUI            Field[bool]          `json:"webUI,omitzero"`
+	ContextMountPath Field[string]        `json:"contextMountPath,omitzero"`
 }
 
 func (in Input) Empty() bool {
-	return !in.Type.Set && !in.Image.Set && !in.Username.Set && !in.Port.Set && !in.WebUI.Set
+	return !in.Type.Set && !in.Image.Set && !in.Username.Set && !in.Port.Set && !in.WebUI.Set && !in.ContextMountPath.Set
 }
 
 func (in Input) Create() (api.HarnessSpec, error) {
@@ -114,6 +115,18 @@ func (in Input) merge(agent *api.HarnessSpec) error {
 	if in.WebUI.Set {
 		agent.WebUI = !in.WebUI.Null && in.WebUI.Value
 	}
+	if in.ContextMountPath.Set {
+		if agent.Type != api.AgentTypeCustom {
+			return fmt.Errorf("agent.contextMountPath requires a custom agent")
+		}
+		if in.ContextMountPath.Null {
+			agent.ContextMountPath = ""
+		} else if in.ContextMountPath.Value == "" {
+			return fmt.Errorf("agent.contextMountPath must be a directory or null")
+		} else {
+			agent.ContextMountPath = in.ContextMountPath.Value
+		}
+	}
 	return nil
 }
 
@@ -154,6 +167,9 @@ func Validate(agent api.HarnessSpec) error {
 	}
 	if agent.WebUI && (agent.Type != api.AgentTypeCustom || agent.Port == nil) {
 		return fmt.Errorf("agent.webUI requires a custom agent with port")
+	}
+	if agent.ContextMountPath != "" && (agent.Type != api.AgentTypeCustom || !api.ValidContextMountPath(agent.ContextMountPath)) {
+		return fmt.Errorf("agent.contextMountPath requires a dedicated Custom directory under /opt outside /opt/cetirun-memory")
 	}
 	return nil
 }

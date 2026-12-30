@@ -3,6 +3,11 @@
 
 package v1alpha1
 
+import (
+	"regexp"
+	"strings"
+)
+
 // AgentType identifies a built-in integration or a user-supplied image.
 type AgentType string
 
@@ -23,6 +28,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.image) || has(self.image)",message="a pinned image cannot be removed",fieldPath=".image"
 // +kubebuilder:validation:XValidation:rule="!self.webUI || self.type == 'custom'",message="webUI is supported only for custom agents",fieldPath=".webUI"
 // +kubebuilder:validation:XValidation:rule="!self.webUI || has(self.port)",message="webUI requires port",fieldPath=".port"
+// +kubebuilder:validation:XValidation:rule="!has(self.contextMountPath) || self.type == 'custom'",message="contextMountPath is supported only for custom agents",fieldPath=".contextMountPath"
 type HarnessSpec struct {
 	// Type selects the integration. Defaults to Hermes and cannot change.
 	// +kubebuilder:validation:Enum=openclaw;hermes;custom
@@ -67,6 +73,22 @@ type HarnessSpec struct {
 	// +kubebuilder:default=false
 	// +optional
 	WebUI bool `json:"webUI,omitempty"`
+
+	// ContextMountPath moves the read-only AGENTS.md and skills directory
+	// together for a Custom image. Omit it to keep the $HOME/.agents mount.
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^/opt/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`
+	// +kubebuilder:validation:XValidation:rule="self != '/opt/cetirun-memory' && !self.startsWith('/opt/cetirun-memory/')",message="contextMountPath must be outside /opt/cetirun-memory"
+	// +optional
+	ContextMountPath string `json:"contextMountPath,omitempty"`
+}
+
+var contextMountPath = regexp.MustCompile(`^/opt/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`)
+
+// ValidContextMountPath checks an explicit Custom path before rendering or saving it.
+func ValidContextMountPath(path string) bool {
+	return len(path) <= 256 && contextMountPath.MatchString(path) &&
+		path != "/opt/cetirun-memory" && !strings.HasPrefix(path, "/opt/cetirun-memory/")
 }
 
 // RegistrySecretRef references one Agent's source registry credential.

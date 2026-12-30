@@ -9,8 +9,8 @@ legacyAnchors:
 The Skill Marketplace delivers approved skills from one Git repository to the
 Agents of policy-bound Teams. An administrator selects the skills of each
 Team. The OpenClaw and Hermes Agents of the Team receive these skills
-read-only in `$HOME/.aks/skills`, and its Custom Agents in
-`$HOME/.agents/skills`.
+read-only in `$HOME/.aks/skills`. Custom Agents read them in the `skills`
+directory of their [managed context](../reference/agent-harness.md#custom-context-directory).
 
 The Skill Marketplace is optional, and it is off by default. The operator runs
 it in two parts:
@@ -227,9 +227,10 @@ claim. The operator refuses an agent chart that mounts the claim in another
 container, or that mounts more than the subtree of the Team.
 
 An OpenClaw or Hermes Agent container receives the copy read-only at
-`$HOME/.aks/skills`. A Custom Agent container receives the whole context view
-read-only at `$HOME/.agents`. There, the skills of the release are in
-`$HOME/.agents/skills`, next to the platform skills, such as `cetirun-memory`.
+`$HOME/.aks/skills`. A Custom Agent receives the whole context view read-only
+at `$HOME/.agents` by default. If the Agent sets `spec.agent.contextMountPath`,
+the container receives the view at that path. The `skills` directory contains
+the release and the platform skills, such as `cetirun-memory`.
 
 The view is an `emptyDir` volume of the Pod. The scratch size of the Sandbox
 of the Agent limits its size. After the start, the Agent reads only its copy.
@@ -237,8 +238,8 @@ A release that the worker publishes later reaches the Agent at its next
 start.
 
 OpenClaw loads `$HOME/.aks/skills` as an extra skill directory, and Hermes
-loads it as an external skill directory. A Custom image loads the skills of
-`$HOME/.agents/skills` as the Custom contract requires. Refer to
+loads it as an external skill directory. A Custom image loads the skills
+from its managed context. Refer to
 [Common initialization and discovery](../reference/agent-harness.md#common-initialization-and-discovery).
 
 ### Skill sources of an Agent
@@ -281,9 +282,10 @@ copy. If the owner or the Agent
 changed the copy, the initializer keeps the changed copy, and it no longer
 updates it. Custom images do not include `connected-services`.
 
-A Custom Agent of the Skill Marketplace finds the Team skills and the
-platform skills together in `$HOME/.agents/skills`, read-only. The image
-decides how it loads them, and where it keeps personal skills.
+With a separate context directory, a Custom image can install personal
+skills in `$HOME/.agents/skills` on the retained HOME volume. The image
+controls discovery. The Agent Policy's `skills.allowed` limits the skills
+that CetiRun distributes. It does not control which personal skills run.
 
 If two skills have the same name, the agent type selects one of them. Refer to
 [Limits](#limits).

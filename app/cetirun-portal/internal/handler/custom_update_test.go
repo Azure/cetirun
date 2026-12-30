@@ -154,6 +154,42 @@ func TestCustomWebUICreateThroughNestedAgent(t *testing.T) {
 	}
 }
 
+func TestCustomContextMountPathRoundTrip(t *testing.T) {
+	h := customManagementHandler()
+	w := httptest.NewRecorder()
+	h.CreateInstance(w, managementRequest(http.MethodPost,
+		`{"instanceName":"research","agent":{"type":"custom","image":"`+managementImage+`","contextMountPath":"/opt/example/context"},"team":"aks"}`))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var response InstanceResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Agent.ContextMountPath != "/opt/example/context" {
+		t.Fatalf("missing context mount in create response: %v", err)
+	}
+	for _, tc := range []struct{ patch, want string }{
+		{`{"port":8080}`, "/opt/example/context"},
+		{`{"contextMountPath":"/opt/other"}`, "/opt/other"},
+		{`{"contextMountPath":null}`, ""},
+	} {
+		stored, err := h.Kube.GetInstanceByName(t.Context(), "alice-research")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := managementRequest(http.MethodPatch, fmt.Sprintf(`{"uid":%q,"resourceVersion":%q,"agent":%s}`, stored.UID, stored.ResourceVersion, tc.patch))
+		r.SetPathValue("name", stored.Name)
+		w := httptest.NewRecorder()
+		h.UpdateInstanceByName(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("patch %s: %d %s", tc.patch, w.Code, w.Body.String())
+		}
+		after, err := h.Kube.GetInstanceByName(t.Context(), stored.Name)
+		if err != nil || after.Spec.Agent.ContextMountPath != tc.want || after.UID != stored.UID ||
+			!ptr.Equal(after.Spec.Agent.Image, stored.Spec.Agent.Image) || ptr.Deref(after.Spec.Agent.Port, 0) != 8080 {
+			t.Fatalf("unexpected Agent after %s: %v", tc.patch, err)
+		}
+	}
+}
+
 func TestCustomWebUIManagementPatch(t *testing.T) {
 	for _, tc := range []struct {
 		fields string

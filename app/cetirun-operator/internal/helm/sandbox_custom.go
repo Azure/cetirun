@@ -22,7 +22,7 @@ func prepareSandboxCustomChart(chrt *chart.Chart, input map[string]any) (*Prepar
 	identity := object(runtime["agent"])
 	request := agents.Request{
 		Type: "custom", Image: text(identity["image"]), Username: text(identity["username"]),
-		WebUI: identity["webUI"] == true,
+		WebUI: identity["webUI"] == true, ContextMountPath: text(identity["contextMountPath"]),
 	}
 	if raw, present := identity["port"]; present && raw != nil {
 		request.Port = ptr.To(number(raw))

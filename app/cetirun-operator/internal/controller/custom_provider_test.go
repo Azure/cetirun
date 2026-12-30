@@ -165,6 +165,33 @@ func pendingHomeProvider(t *testing.T) (*KubernetesCustomBindings, *api.Agent) {
 	return p, instance
 }
 
+func TestCustomInstructionsFollowContextMount(t *testing.T) {
+	p, instance := pendingHomeProvider(t)
+	team := &api.Team{}
+	team.Spec.MemberContext.Role = "Keep the literal $CETIRUN_CONTEXT_ROOT in Team content"
+	for _, mount := range []string{"", "/opt/example/context"} {
+		instance.Spec.Agent.ContextMountPath = mount
+		b, err := p.Resolve(t.Context(), instance, team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := &corev1.ConfigMap{}
+		if err := p.reconciler.Get(t.Context(), client.ObjectKey{Namespace: b.Namespace.Name, Name: b.Context.Name}, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		root := mount
+		if root == "" {
+			root = "$HOME/.agents"
+		}
+		for key, path := range b.Context.Files {
+			if path == "AGENTS.md" && (!strings.Contains(snapshot.Data[key], root+"/skills") ||
+				!strings.Contains(snapshot.Data[key], team.Spec.MemberContext.Role)) {
+				t.Fatalf("instructions did not match the selected root or changed Team content: %s", snapshot.Data[key])
+			}
+		}
+	}
+}
+
 func TestKubernetesCustomHomeIsCreatedByChart(t *testing.T) {
 	p, instance := pendingHomeProvider(t)
 	ctx := context.Background()

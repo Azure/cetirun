@@ -209,8 +209,8 @@ outcome:
   can then complete a saved sign-in.
 
 For an Agent create or update, `fields` names the top-level fields of the
-request. The administrator update names `agent.image`, `agent.port`, and
-`agent.webUI` separately. For a Team, Sandbox, or Agent Policy create, it names
+request. The administrator update names `agent.image`, `agent.port`,
+`agent.webUI`, and `agent.contextMountPath` separately. For a Team, Sandbox, or Agent Policy create, it names
 the spec fields that the create sets. For their update, it names the spec
 fields whose values change. Other changes have no fields.
 
@@ -325,8 +325,9 @@ The **Admin → Agents** pages use these admin-only endpoints. The responses use
   events of the Agent and of its namespace, and the Pods. An `errors` list
   names each part that the Portal cannot read.
 - `PATCH /api/v1/admin/instances/{name}` changes `displayName`, `model`, and
-  `agent.image`. For a Custom Agent, it also changes `agent.port` and
-  `agent.webUI`, and a new image must be one of the approved digests, as for
+  `agent.image`. For a Custom Agent, it also changes `agent.port`,
+  `agent.webUI`, and [`agent.contextMountPath`](agent-harness.md#custom-context-directory).
+  A null context path restores the default mount. A new image must be one of the approved digests, as for
   [Agent creation](#agent-creation-options). It cannot change the owner, the
   credentials, or the lifecycle controls.
 - `DELETE /api/v1/admin/instances/{name}` returns `202 Accepted`. The operator

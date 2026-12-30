@@ -162,6 +162,7 @@ func testCommonCustomAPIServer(t *testing.T, capture bool) {
 						agent.Spec.Agent.Port = nil
 					} else {
 						agent.Spec.Agent.WebUI = true
+						agent.Spec.Agent.ContextMountPath = "/opt/example/context"
 					}
 					if err := h.member.Patch(h.ctx, agent, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 						t.Fatal("served Custom endpoint request:", err)
@@ -184,6 +185,14 @@ func testCommonCustomAPIServer(t *testing.T, capture bool) {
 				expected := reconciledExpectationForTest(t, h.nativeSandboxFixture)
 				workload := h.workload(t)
 				main := workload.Spec.Template.Spec.Containers[0]
+				if endpoint == "web-ui" {
+					if !slices.Contains(main.Env, corev1.EnvVar{Name: "CETIRUN_CONTEXT_ROOT", Value: "/opt/example/context"}) ||
+						!slices.ContainsFunc(main.VolumeMounts, func(m corev1.VolumeMount) bool {
+							return m.Name == "context-view" && m.MountPath == "/opt/example/context" && m.ReadOnly && m.SubPath == "current"
+						}) {
+						t.Fatal("the served Custom Agent did not receive the selected read-only context")
+					}
+				}
 				if len(main.Command) != 0 || len(main.Args) != 0 || !ptr.Deref(main.SecurityContext.RunAsNonRoot, false) ||
 					(capture && ptr.Deref(main.SecurityContext.RunAsUser, 0) != 1024) ||
 					(!capture && main.SecurityContext.RunAsUser != nil) {
@@ -253,6 +262,13 @@ func testCommonCustomAPIServer(t *testing.T, capture bool) {
 				pod := reconciledPodForTest(t, &observed, expected.Workloads[0])
 				pod.Spec.Overhead = nil
 				for _, mutate := range []func(*corev1.Pod){
+					func(p *corev1.Pod) {
+						for i, mount := range p.Spec.Containers[0].VolumeMounts {
+							if mount.Name == "context-view" {
+								p.Spec.Containers[0].VolumeMounts[i].ReadOnly = false
+							}
+						}
+					},
 					func(p *corev1.Pod) { p.Spec.Containers[0].Command = []string{"changed"} },
 					func(p *corev1.Pod) { p.Spec.Containers[0].SecurityContext.RunAsUser = ptr.To[int64](0) },
 					func(p *corev1.Pod) { p.Spec.RuntimeClassName = ptr.To("unapproved-runtime") },

@@ -92,6 +92,10 @@ spec:
               value: /etc/cetirun/init-home-common.sh
             - name: CETIRUN_CONTEXT_DIR
               value: /etc/cetirun-context
+            {{- with $r.agent.contextMountPath }}
+            - name: CETIRUN_CONTEXT_ROOT
+              value: {{ . | quote }}
+            {{- end }}
             - name: CETIRUN_CONTEXT_VIEW
               value: /etc/cetirun-context-view
             {{- if .Values.skills.shared }}
@@ -240,7 +244,7 @@ spec:
               readOnly: true
             {{- end }}
             - name: context-view
-              mountPath: {{ printf "%s/.agents" $r.agent.home | quote }}
+              mountPath: {{ include "cetirun.context.root" . | quote }}
               subPath: current
               readOnly: true
             {{- with $s.loopbackProbe }}

@@ -19,7 +19,7 @@ Licensed under the MIT License.
 {{- fail "Built-in Memory Context must use the native HOME" -}}
 {{- end -}}
 {{- range .Values.extraEnv -}}
-{{- if hasPrefix "CETIRUN_MEMORY_" .name -}}{{- fail "Memory environment is platform-owned" -}}{{- end -}}
+{{- if or (hasPrefix "CETIRUN_MEMORY_" .name) (eq .name "CETIRUN_CONTEXT_ROOT") -}}{{- fail "Memory environment is platform-owned" -}}{{- end -}}
 {{- end -}}
 {{- $reserved := list "/opt/cetirun-memory" (printf "%s/.cetirun/memory" .Values.memoryContext.home) -}}
 {{- range .Values.extraVolumeMounts -}}

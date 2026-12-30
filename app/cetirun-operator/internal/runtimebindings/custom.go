@@ -45,8 +45,8 @@ type Home struct {
 	Claim   *HomeClaim `json:"claim"`
 }
 
-// Context is an immutable ConfigMap snapshot. Files maps keys to paths under
-// HOME/.agents. Its owner supplies approved content, not executable init hooks.
+// Context is an immutable ConfigMap snapshot. Files maps keys to paths
+// relative to the read-only context mount.
 type Context struct {
 	ObjectReference
 	Files map[string]string `json:"files"`

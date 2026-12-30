@@ -424,7 +424,7 @@ Sources: [OpenClaw helpers](/app/cetirun-chart/templates/agents/openclaw/_runtim
 | `sidecarScope.enabled` | `true`. It limits the scope of service discovery. |
 | `logger.enabled`, `logger.scanInterval` | `true`, 30 seconds |
 | `skills.shared` | `false`. An optional static Blob CSI PV and PVC. `make deploy` sets `true` when the environment file has the `sharedSkills` block, and `false` without the block. |
-| `skills.protocol`, `skills.mountPath` | `nfs`, `/home/vibe/.aks/skills`. Native Agents mount shared skills directly, read-only. Custom exposes a read-only alias to its composed context view. |
+| `skills.protocol`, `skills.mountPath` | `nfs`, `/home/vibe/.aks/skills`. Native Agents mount shared skills directly, read-only. To change the [Custom context directory](agent-harness.md#custom-context-directory), use `spec.agent.contextMountPath`. |
 | `skills.secretName`, `skills.mountOptions` | Empty, `[]`. Non-NFS protocols must have a namespace-local staging Secret. |
 | `skills.npm`, `skills.clawHub` | Empty lists. The ClawHub installer is not implemented. |
 | `skills.npmRegistry` | `https://registry.npmjs.org/`, the public npm registry. If the cluster cannot reach it, set an approved mirror. With `make deploy`, set `sharedSkills.npmRegistry` in the environment file. |
@@ -621,7 +621,7 @@ For all values and their defaults, see
 | `customRuntime.approvedImages` | `[]`. The approved Custom images, at most 64. Each entry is an exact `repository@sha256:<digest>` reference. |
 | `customRuntime.imageUsers` | `{}`. The numeric UID and GID of each approved image that uses observed-SNI capture (`blockedFQDNs`). Each key must be in `approvedImages`. UID 1337 is reserved for the proxy. |
 | `customRuntime.storageClass`, `customRuntime.storageSize`, `customRuntime.accessMode`, `customRuntime.fsGroup` | `default`, `100Gi`, `ReadWriteOnce`, `1024`. The HOME claim template and the volume group of Custom Agents without a Sandbox. |
-| `customRuntime.context` | The read-only context files of Custom Agents. It must contain `AGENTS.md` and `skills/cetirun-memory/SKILL.md`. The JSON form of the whole `customRuntime` value, these files included, must be at most 64 KiB. |
+| `customRuntime.context` | The read-only context files of Custom Agents without a Sandbox. It must contain `AGENTS.md` and `skills/cetirun-memory/SKILL.md`. In the platform `AGENTS.md`, the Operator replaces `$CETIRUN_CONTEXT_ROOT` with the selected path or `$HOME/.agents` before it adds Team text. The JSON form of the whole `customRuntime` value, these files included, must be at most 64 KiB. |
 | `memoryContext.enabled`, `memoryContext.image` | `true`, empty. `make deploy` sets `enabled: true`, and it sets the platform value `global.memoryContext.image` to the Memory image of the release. See [Private Memory Context](agent-harness.md#private-memory-context). |
 | `sandboxAdmission.teamAssignments` | `[]`. Trusted assignments of Kubernetes users or groups to Teams for Agents that a user writes directly. Conflicting memberships are rejected. Portal roles or Team names from the caller are not proof. |
 | `sandboxAdmission.timeoutSeconds` | `10`. The timeout of each webhook call, from 1 to 30 when `enforce` is `true`. |

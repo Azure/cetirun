@@ -198,6 +198,27 @@ test("the native bridge loads the common Agent context, not a second asset copy"
   await assert.rejects(createMemoryBridge(f.env, { assets: await loadAssets(f.assets) }));
 });
 
+test("Custom context comes only from the selected root and uses the existing private store", async t => {
+  const f = await fixture(t);
+  const directory = await mkdtemp(path.join(stage, "managed-"));
+  const file = path.join(directory, "AGENTS.md");
+  const personal = path.join(f.home, ".agents/AGENTS.md");
+  await writeFile(personal, "Personal instructions");
+  await writeFile(file, "Managed instructions");
+  await f.bridge.session(f.binding).tool({ command: "capture", payload: { note: note(f) } }, "seed");
+  const env = { ...f.env, CETIRUN_CONTEXT_ROOT: directory };
+  const assets = await loadAssets(f.assets);
+  const bridge = await createMemoryBridge(env, { assets });
+  const composed = await bridge.session(f.binding).context();
+  assert.ok(composed.startsWith("Managed instructions"));
+  assert.ok(composed.includes("Private fixture marker"));
+  assert.ok(!composed.includes("Personal instructions"));
+  await rm(file);
+  await assert.rejects(createMemoryBridge(env, { assets }));
+  await symlink(personal, file);
+  await assert.rejects(createMemoryBridge(env, { assets }), /AgentContextUnavailable/);
+});
+
 test("OpenClaw asset failures disable Memory without an unhandled rejection", async () => {
   const hooks = new Map();
   registerMemory({ on: (name, fn) => hooks.set(name, fn), registerTool() {} }, { bridge: Promise.reject(new Error("synthetic asset mismatch")) });

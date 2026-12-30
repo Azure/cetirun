@@ -165,12 +165,12 @@ an Agent reads each kind of skill and when a change reaches the Agent.
 
 | Skill source | Where the Agent reads it | Agents that get it |
 | --- | --- | --- |
-| Team skills from shared storage | OpenClaw and Hermes: read-only at `skills.mountPath` (default `/home/vibe/.aks/skills`). A change appears without a restart. Custom: in the read-only `$HOME/.agents` view, which init rebuilds when a new Pod starts. A non-default `skills.mountPath` adds a read-only alias of that view | Standard Agents, from `sharedSkills` or the Team `skillStorage` |
+| Team skills from shared storage | OpenClaw and Hermes read the shared volume at `skills.mountPath` (default `/home/vibe/.aks/skills`). A change appears without a restart. Custom reads a [read-only context](../reference/agent-harness.md#custom-context-directory) that init rebuilds when a new Pod starts. | Standard Agents, from `sharedSkills` or the Team `skillStorage` |
 | Team skills from a release | A copy of the Skill Marketplace release of the Team. Init makes the copy when the Pod starts. Without the Skill Marketplace, the read-only content of the published skills catalog (`sandboxSources.skillsCatalogConfigMapName`) | Sandbox Agents |
-| Platform Memory skill | `/opt/cetirun-memory/skills`, or the `$HOME/.agents` view of a Custom Agent | Agents with Memory |
+| Platform Memory skill | `/opt/cetirun-memory/skills`, or the managed context of a Custom Agent | Agents with Memory |
 | Image skill `connected-services` | `~/.openclaw/skills` or `~/.hermes/skills`. Init updates it at the next start after an image upgrade. A copy that a user changed stays, and init does not update it again | OpenClaw and Hermes. Custom images do not have it |
 | npm packages | `/home/vibe/.cetirun/skills/npm/` | Standard Agents |
-| Personal skills | `$HOME/.agents/skills`, a writable directory in HOME | OpenClaw and Hermes |
+| Personal skills | `$HOME/.agents/skills`, a writable directory in HOME | OpenClaw, Hermes, and Custom images that use a separate context directory and support personal skills |
 
 The configuration of each agent type decides how the agent finds these
 directories and which one wins. Refer to
@@ -199,8 +199,8 @@ The Skill Marketplace publishes the skills
 that a policy-bound Team selects from one Git repository. When a
 Sandbox Agent of the Team starts, init copies the Team's
 published skills into the Pod. An OpenClaw or Hermes Agent reads this copy
-read-only at `$HOME/.aks/skills`, and a Custom Agent in
-`$HOME/.agents/skills`. Other Agents do not receive marketplace skills.
+read-only at `$HOME/.aks/skills`. A Custom Agent reads the copy in the
+`skills` directory of its context. Other Agents do not receive marketplace skills.
 
 Only standard Agents install npm packages. A Sandbox Agent with an `npm:`
 entry does not start, as the

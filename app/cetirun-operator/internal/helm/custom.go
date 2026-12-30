@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
@@ -17,6 +18,8 @@ import (
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chartutil"
 )
+
+var ErrCustomContextMountUnsupported = errors.New("does not support spec.agent.contextMountPath")
 
 func prepareCustomChart(chrt *chart.Chart, input map[string]any, request AgentRequest, validateRender bool) (*PreparedRelease, error) {
 	if len(chrt.CRDObjects()) != 0 {
@@ -124,7 +127,8 @@ func prepareCustomChart(chrt *chart.Chart, input map[string]any, request AgentRe
 	}
 	// Custom publishes the approved view at its contract path, independent of
 	// the native agents' discovery paths retained in shared platform settings.
-	ensureObject(coalesced, "skills")["mountPath"] = agent.HomeDir + "/.agents/skills"
+	context := runtimebindings.ContextMount(agent.HomeDir, agent.ContextMountPath)
+	ensureObject(coalesced, "skills")["mountPath"] = context.MountPath + "/skills"
 	if err := validateCustomPlatformValues(coalesced, agent, ""); err != nil {
 		return nil, err
 	}

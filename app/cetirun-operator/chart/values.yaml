@@ -516,7 +516,7 @@ customRuntime:
     AGENTS.md: |
       # CetiRun agent context
       Work within the owner's requested scope. Approved skills are available
-      under $HOME/.agents/skills. Read a relevant SKILL.md before using it.
+      under $CETIRUN_CONTEXT_ROOT/skills. Read a relevant SKILL.md before using it.
       This context and the skills view are read-only. Preserve user files.
       Use cetirun-memory for durable notes in private HOME. Do not put credentials
       or private session content into shared skills.

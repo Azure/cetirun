@@ -4,6 +4,7 @@
 package helm
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	w "github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/sandboxworkload/testfixture"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -62,6 +64,82 @@ func customSandboxRenderInput(port *int32, webUI bool) (w.Input, map[string]any)
 	values["ttyd"] = map[string]any{"enabled": false}
 	values["desktop"] = map[string]any{"enabled": false}
 	return input, values
+}
+
+func TestCustomSandboxSeparateContext(t *testing.T) {
+	const root = "/opt/cetirun-context"
+	for _, team := range []string{"", "first-team", "second-team"} {
+		t.Run(team, func(t *testing.T) {
+			input, values := customSandboxRenderInput(nil, false)
+			input.CustomAgent.ContextMountPath = root
+			input.CustomAgent.Environment = append(input.CustomAgent.Environment, w.CustomEnvironment{Name: "CETIRUN_CONTEXT_ROOT", Value: root})
+			object(values["agentRequest"])["contextMountPath"] = root
+			memory := team != ""
+			values["memoryOptions"] = MemoryOptions{Enabled: memory, Registry: "registry.example.com"}
+			if team != "" {
+				fixture := testfixture.NewForTeam("custom", types.UID(team))
+				input.Resolution, input.Controls = fixture.Input.Resolution, fixture.Input.Controls
+				input.Skills, input.SkillsMode = fixture.Input.Skills, ""
+				input.SkillMarketplace = &w.SkillMarketplaceInput{
+					TeamPath:        api.SkillMarketplaceTeamPath(team),
+					SelectionDigest: api.SkillMarketplaceSelectionDigest([]string{team + "-skill"}),
+				}
+			}
+			bundle, err := w.Build(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chart := testChart(t)
+			prepared, err := PrepareSandboxChart(chart, values, nil, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			template, err := prepared.SandboxTemplate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertCustomContext(t, template.Spec, root, true)
+			if team != "" {
+				assertSkillMarketplacePodAdmission(t, prepared)
+			}
+			for _, change := range []func(*corev1.Container){
+				func(c *corev1.Container) {
+					for i, mount := range c.VolumeMounts {
+						if mount.Name == "context-view" {
+							c.VolumeMounts[i].ReadOnly = false
+						}
+					}
+				},
+				func(c *corev1.Container) {
+					c.Env = append(c.Env, corev1.EnvVar{Name: "CETIRUN_CONTEXT_ROOT", Value: "/home/worker/.agents"})
+				},
+			} {
+				changed := template.DeepCopy()
+				change(&changed.Spec.Containers[0])
+				if err := bundle.ValidateReconciledTemplate(changed, prepared.Agent.Image, memory, prepared.Agent.Port); err == nil {
+					t.Fatal("accepted a modified context mount or environment")
+				}
+			}
+			delete(chart.Metadata.Annotations, "cetirun.microsoft.com/custom-context-mount-path")
+			if _, err := PrepareSandboxChart(chart, values, nil, bundle); !errors.Is(err, ErrCustomContextMountUnsupported) {
+				t.Fatal("earlier Sandbox chart ignored the context path:", err)
+			}
+		})
+	}
+}
+
+func TestCustomSandboxContextCannotCoverIdentity(t *testing.T) {
+	input, _ := customSandboxRenderInput(nil, false)
+	input.Controls.Volumes = []corev1.Volume{{Name: "identity", VolumeSource: corev1.VolumeSource{
+		ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "identity"}},
+	}}}
+	input.Controls.VolumeMounts = []corev1.VolumeMount{{Name: "identity", MountPath: "/opt/example/identity", ReadOnly: true}}
+	for _, root := range []string{"/opt/example", "/opt/example/identity", "/opt/example/identity/context"} {
+		input.CustomAgent.ContextMountPath = root
+		if _, err := w.Build(input); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Fatalf("expected overlapping mount rejection for %q: %v", root, err)
+		}
+	}
 }
 
 func TestCustomSandboxRenderPreservesHarnessAndGatewayContract(t *testing.T) {

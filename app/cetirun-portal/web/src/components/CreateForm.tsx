@@ -8,6 +8,7 @@ import { useFeatures } from "../hooks/useFeatures";
 import { useCreateOptions } from "../hooks/useCreateOptions";
 import type { AgentType } from "../types/instance";
 import { TeamPicker } from "./TeamPicker";
+import { ContextMountPathField, validContextMountPath } from "./ContextMountPathField";
 import { RateLimitsSummary } from "./RateLimitsSummary";
 import { CreateInstanceError } from "../api/instance";
 
@@ -29,6 +30,7 @@ export function CreateForm({ onCreated, onCancel }: {
   const [username, setUsername] = useState("vibe");
   const [port, setPort] = useState("");
   const [webUI, setWebUI] = useState(false);
+  const [contextMountPath, setContextMountPath] = useState("");
   const [validationError, setValidationError] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [team, setTeam] = useState("");
@@ -112,6 +114,7 @@ export function CreateForm({ onCreated, onCancel }: {
       setTailscaleAuthKey("");
       setAgentIdentityEnabled(false);
       setWebUI(false);
+      setContextMountPath("");
       setPort("");
       setValidationError("");
     }
@@ -128,6 +131,7 @@ export function CreateForm({ onCreated, onCancel }: {
   const identitySupported = agentType !== "custom" || !!options?.agentIdentity.customAllowed;
   const effectiveIdentity = identitySupported && !!options?.agentIdentity.allowed && (options.agentIdentity.required || agentIdentityEnabled);
   const creationBlocked = createMutation.isPending || featuresLoading || !!featuresError || !options ||
+    (custom && !validContextMountPath(contextMountPath)) ||
     optionsQuery.isFetching || !!options.blocked || !!customAvailabilityMessage || !allowedAgentTypes.includes(agentType) ||
     (options.agentIdentity.required && (!options.agentIdentity.allowed || !identitySupported)) ||
     (gatewayModels && (!catalogKnown || noModelSource || chartUnsupported || agentTypesUnknown));
@@ -156,7 +160,7 @@ export function CreateForm({ onCreated, onCancel }: {
     createMutation.mutate({
       instanceName,
       agent: custom
-        ? { type: agentType, image: image.trim(), username, port: httpPort, webUI: webUI || undefined }
+        ? { type: agentType, image: image.trim(), username, port: httpPort, webUI: webUI || undefined, contextMountPath: contextMountPath || undefined }
         : { type: agentType, image: image.trim() || undefined },
       registryAuth: privateRegistry ? { username: registryUsername, password: registryPassword } : undefined,
       requestId: privateRegistry ? requestId : undefined,
@@ -219,6 +223,7 @@ export function CreateForm({ onCreated, onCancel }: {
             setTailscaleAuthKey("");
             setAgentIdentityEnabled(false);
             setWebUI(false);
+            setContextMountPath("");
             setValidationError("");
           }}
         >
@@ -256,6 +261,7 @@ export function CreateForm({ onCreated, onCancel }: {
           <Field label="Agent Username" required hint="An existing non-root user in the image; HOME is /home/<username>. This cannot change after creation.">
             <Input value={username} onChange={(_, data) => setUsername(data.value)} required maxLength={32} pattern={"[a-z_][a-z0-9_\\-]{0,31}"} />
           </Field>
+          <ContextMountPathField value={contextMountPath} onChange={setContextMountPath} />
           <Switch checked={webUI} label="Serve Web UI" onChange={(_, data) => setWebUI(data.checked)} />
           <Field label={webUI ? "Web UI Port" : "HTTP Port (optional)"} required={webUI}
             hint={webUI ? "Serve a browser UI through platform authentication instead of the Chat API. The image must support /ui/<instance>/ and /healthz." : "Leave blank for headless operation. Platform Terminal and Desktop do not need this port."}>

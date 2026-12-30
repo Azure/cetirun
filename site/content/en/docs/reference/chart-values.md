@@ -278,7 +278,7 @@ Source: [app/cetirun-chart/values.yaml](/app/cetirun-chart/values.yaml).
 | `skills.resourceGroup` | `""` | Azure resource group containing the storage account |
 | `skills.storageAccount` | `""` | Azure storage account name |
 | `skills.containerName` | `"aks-skills"` | Blob container name |
-| `skills.mountPath` | `"/home/vibe/.aks/skills"` | Shared skills are included in $HOME/.agents/skills. A different path adds a read-only alias to the same composed view for native Agents. |
+| `skills.mountPath` | `"/home/vibe/.aks/skills"` | Read-only shared skills directory for OpenClaw and Hermes. Custom Agents read the `skills` directory of their [managed context](agent-harness.md#custom-context-directory). |
 | `skills.clawHub` | `[]` | ClawHub skill package names (reserved for future init-skills implementation). |
 | `skills.npm` | `[]` | npm package names installed into /home/vibe/.cetirun/skills/npm/\<name> by the init-skills init container. Specs can be bare ("matrix"), scoped ("@scope/name"), or version-pinned ("name@1.2.3"). |
 | `skills.npmRegistry` | `"https://registry.npmjs.org/"` | npm registry for runtime npm skill installation. Defaults to public npm; override to use a different package mirror. |

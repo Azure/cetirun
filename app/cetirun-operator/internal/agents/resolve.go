@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
 	"k8s.io/utils/ptr"
 )
 
@@ -44,8 +45,11 @@ func ResolveCustom(request Request) (ResolvedAgent, error) {
 	if request.WebUI && request.Port == nil {
 		return ResolvedAgent{}, fmt.Errorf("spec.agent.webUI requires port")
 	}
+	if request.ContextMountPath != "" && !api.ValidContextMountPath(request.ContextMountPath) {
+		return ResolvedAgent{}, fmt.Errorf("invalid spec.agent.contextMountPath: use a dedicated directory under /opt outside /opt/cetirun-memory")
+	}
 	agent := ResolvedAgent{Type: request.Type, Image: request.Image, Username: request.Username,
-		HomeDir: "/home/" + request.Username, WebUI: request.WebUI}
+		HomeDir: "/home/" + request.Username, WebUI: request.WebUI, ContextMountPath: request.ContextMountPath}
 	if request.Port != nil {
 		agent.Port = ptr.To(*request.Port)
 	}
@@ -61,6 +65,9 @@ func Resolve(request Request, profile Profile) (ResolvedAgent, error) {
 	}
 	if request.WebUI {
 		return ResolvedAgent{}, fmt.Errorf("spec.agent.webUI requires a custom agent")
+	}
+	if request.ContextMountPath != "" {
+		return ResolvedAgent{}, fmt.Errorf("spec.agent.contextMountPath requires a custom agent")
 	}
 	if profile.ID == "" || profile.Image == "" || profile.Port < 1 || profile.Port > 65535 {
 		return ResolvedAgent{}, fmt.Errorf("incomplete runtime profile")
