@@ -28,12 +28,13 @@ const (
 	gatewayVerificationUnavailable = "VerificationUnavailable"
 )
 
-// Only read failures qualify. An unconfirmed write or its readback must
-// still follow the normal failure path.
+// Owner setup can create a team, user or membership without changing the
+// existing key. An unconfirmed key write or its readback never qualifies.
 type gatewayReadError struct {
-	err          error
-	keyRead      bool
-	listedGroups map[string]bool // a successful listing before a pricing lookup failed
+	err           error
+	keyRead       bool
+	listedGroups  map[string]bool // a successful listing before a pricing lookup failed
+	desiredModels []string        // the current grant computed before owner setup failed
 }
 
 func (e *gatewayReadError) Error() string { return e.err.Error() }
@@ -126,6 +127,9 @@ func (r *AgentReconciler) retryGatewayOutage(ctx context.Context, agent *api.Age
 				return 0, nil
 			}
 		}
+	}
+	if read.desiredModels != nil && !slices.Equal(read.desiredModels, aiGatewayKeyModels(status.AIGateway.AccessGroups)) {
+		return 0, nil
 	}
 	if !read.keyRead && !r.gatewayKeyUnchangedOrUnavailable(ctx, current) {
 		return 0, nil

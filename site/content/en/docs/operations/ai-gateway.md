@@ -628,7 +628,9 @@ README's [Availability](/app/cetirun-ai-gateway/chart/README.md#availability).
 ## Temporary AI Gateway outages
 
 The AI Gateway can return HTTP 503 when the operator reads the model catalog,
-pricing policy or virtual key. During a temporary outage, the operator can
+pricing policy or virtual key. After a restart, the operator also makes sure
+that the AI Gateway team, user and membership exist. If any of these
+requests fails temporarily, the operator can
 leave a deployed Sandbox Agent running, including a Pod that is still
 starting. Model requests can fail even if the Agent stays `Ready`.
 

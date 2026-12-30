@@ -741,6 +741,9 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 	models := aiGatewayKeyModels(groups)
 	teamID, userID, err := r.ensureAIGatewayOwner(ctx, client, instance, false)
 	if err != nil {
+		if grant.policyBound && status.KeyID != "" {
+			err = &gatewayReadError{err: err, desiredModels: models}
+		}
 		return aiGatewayDegraded(instance, "GatewayOwnerFailed", err)
 	}
 	value, err := r.ensureAIGatewayKeySecret(ctx, instance, false)

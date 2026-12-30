@@ -102,6 +102,7 @@ func TestReconciledSandboxCatalogOutageStillHolds(t *testing.T) {
 	for _, change := range []string{
 		"deadline", "stale verification", "missing Sandbox evidence", "Agent generation", "Team routers", "policy limits",
 		"revocation", "Gateway settings", "model removed", "model removed during pricing failure", "forbidden",
+		"router withdrawn during owner setup", "key owner changed during owner setup",
 	} {
 		t.Run(change, func(t *testing.T) {
 			ctx := context.Background()
@@ -171,6 +172,15 @@ func TestReconciledSandboxCatalogOutageStillHolds(t *testing.T) {
 				f.gateway.listErr, f.gateway.shared = nil, nil
 			case "forbidden":
 				f.gateway.listErr = &aigateway.APIError{StatusCode: http.StatusForbidden}
+			case "router withdrawn during owner setup", "key owner changed during owner setup":
+				f.gateway.listErr = nil
+				f.gateway.teamErr = &aigateway.APIError{StatusCode: http.StatusInternalServerError}
+				if change == "router withdrawn during owner setup" {
+					f.gateway.shared = append(f.gateway.shared, wideSharedModel())
+					setRouter(t, f.gateway, testSharedModelOne, aigateway.Router{Models: []aigateway.RouterModel{tierModel("SIMPLE", testWideModel)}})
+				} else {
+					f.gateway.keys[aigateway.Token(f.gateway.generated[0].Key)].UserID = "another-user"
+				}
 			}
 			f.r = restartEntraReconciler(f.r)
 			f.reconcileOK(t)
@@ -187,30 +197,40 @@ func TestReconciledSandboxCatalogOutageStillHolds(t *testing.T) {
 	}
 }
 
-func TestReconciledSandboxGatewayReadOutage(t *testing.T) {
-	for _, failure := range []string{"pricing", "key"} {
+func TestReconciledSandboxGatewayVerificationOutage(t *testing.T) {
+	for _, failure := range []string{"pricing", "key", "team", "user", "membership"} {
 		t.Run(failure, func(t *testing.T) {
 			f := readyPolicyRateLimitFixture(t, "openclaw", true)
 			f.reconcileOK(t)
+			workload := f.workload(t)
 			key := f.gateway.keys[aigateway.Token(f.gateway.generated[0].Key)]
-			outage := &aigateway.APIError{StatusCode: http.StatusServiceUnavailable}
-			if failure == "pricing" {
-				f.gateway.blockErr = outage
-			} else {
-				f.gateway.getErr = outage
+			switch failure {
+			case "pricing":
+				f.gateway.blockErr = &aigateway.APIError{StatusCode: http.StatusServiceUnavailable}
+			case "key":
+				f.gateway.getErr = &aigateway.APIError{StatusCode: http.StatusServiceUnavailable}
+			case "team":
+				f.gateway.teamErr = &aigateway.APIError{StatusCode: http.StatusInternalServerError}
+			case "user":
+				f.gateway.userErr = &aigateway.APIError{StatusCode: http.StatusInternalServerError}
+			case "membership":
+				f.gateway.memberErr = &aigateway.APIError{StatusCode: http.StatusInternalServerError}
 			}
 			for range 2 {
 				f.r = restartEntraReconciler(f.r)
 				result, err := f.reconcile()
-				if err != nil || result.RequeueAfter != 15*time.Second || f.current(t).Status.Phase != api.PhaseReady ||
-					ptr.Deref(f.workload(t).Spec.Replicas, 0) != 1 || key.Blocked {
-					t.Fatalf("%s read outage disrupted the workload: result=%v err=%v", failure, result, err)
+				agent := f.current(t)
+				if err != nil || result.RequeueAfter != 15*time.Second || agent.Status.Phase != api.PhaseReady ||
+					agent.Status.Policy.Phase != "Applied" || f.workload(t).ResourceVersion != workload.ResourceVersion || key.Blocked {
+					t.Fatalf("%s outage disrupted the workload: result=%v err=%v", failure, result, err)
 				}
 			}
 			f.gateway.blockErr, f.gateway.getErr = nil, nil
+			f.gateway.teamErr, f.gateway.userErr, f.gateway.memberErr = nil, nil, nil
 			f.reconcileOK(t)
-			if !meta.IsStatusConditionTrue(f.current(t).Status.Conditions, api.ConditionAIGatewayReady) || key.Blocked {
-				t.Fatal("the original key did not recover")
+			if !meta.IsStatusConditionTrue(f.current(t).Status.Conditions, api.ConditionAIGatewayReady) || key.Blocked ||
+				f.workload(t).ResourceVersion != workload.ResourceVersion || len(f.gateway.generated) != 1 {
+				t.Fatal("recovery changed the workload or key")
 			}
 		})
 	}
