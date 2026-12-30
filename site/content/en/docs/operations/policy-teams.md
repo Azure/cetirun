@@ -398,6 +398,10 @@ next check, which can take about 15 minutes.
 | Change a StorageClass, including its labels | Agents whose pool or default registration allows that class for HOME, even if their HOME uses a different class |
 | Delete and recreate the ConfigMap | All Agents that use the common executor, because the ConfigMap gets a new UID |
 
+After a `platform.json` edit, the operator must verify the new configuration
+for each Agent. Until then, an AI Gateway outage can stop Agents in unchanged
+pools. Refer to [Temporary AI Gateway outages](ai-gateway.md#temporary-ai-gateway-outages).
+
 A default registration without `allowedHomeStorageClasses` allows every
 registered StorageClass. Adding a StorageClass for a new pool also restarts
 Agents that use this default registration.

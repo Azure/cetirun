@@ -98,6 +98,61 @@ func TestReconciledSandboxCatalogOutage(t *testing.T) {
 	}
 }
 
+func TestReconciledSandboxCatalogOutageAfterUnrelatedPoolEdit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		refreshFirst bool
+	}{
+		{"before successful reconcile", false},
+		{"after successful reconcile", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, "openclaw", true, false,
+				withFlexMultiPoolRuntime(t, "flex-site-a"), withReconciledCoordination(t))
+			settleReadyForTest(t, f)
+			f.reconcileOK(t)
+			before, workload := f.current(t), f.workload(t)
+			key := f.gateway.keys[aigateway.Token(f.gateway.generated[0].Key)]
+			if before.Status.Phase != api.PhaseReady || ptr.Deref(workload.Spec.Replicas, 0) != 1 || key.Blocked {
+				t.Fatal("pool A must start Ready with one replica and an active key")
+			}
+
+			updateContainerPlatformForTest(t, f.r, f.kube, func(document *SandboxPlatformConfiguration) {
+				pool := document.Pools["flex-site-b"]
+				pool.Platform.Topology.Revision += "-updated"
+				document.Pools["flex-site-b"] = pool
+			})
+			if tc.refreshFirst {
+				f.reconcileOK(t)
+			}
+			calls := f.gateway.listCalls
+			f.gateway.listErr = &aigateway.APIError{StatusCode: http.StatusServiceUnavailable}
+			result, err := f.reconcile()
+			agent, current := f.current(t), f.workload(t)
+			if err != nil || f.gateway.listCalls == calls {
+				t.Fatalf("expected reconciliation to handle a catalog 503: calls=%d err=%v", f.gateway.listCalls-calls, err)
+			}
+			if current.UID != workload.UID || !reflect.DeepEqual(current.Spec.Template, workload.Spec.Template) {
+				t.Fatal("editing pool B replaced the pool A StatefulSet or changed its Pod template")
+			}
+			if !tc.refreshFirst {
+				if agent.Status.Phase != api.PhasePending || ptr.Deref(current.Spec.Replicas, -1) != 0 ||
+					agent.Status.AccessURL != "" || !key.Blocked {
+					t.Fatalf("stale platform ConfigMap did not trigger a hold: phase=%s replicas=%d blocked=%t",
+						agent.Status.Phase, ptr.Deref(current.Spec.Replicas, -1), key.Blocked)
+				}
+				return
+			}
+			condition := meta.FindStatusCondition(agent.Status.Conditions, api.ConditionAIGatewayReady)
+			if agent.Status.Phase != api.PhaseReady || ptr.Deref(current.Spec.Replicas, 0) != 1 ||
+				key.Blocked || result.RequeueAfter != 15*time.Second || condition == nil ||
+				condition.Status != metav1.ConditionUnknown || condition.Reason != "VerificationUnavailable" {
+				t.Fatalf("expected the refreshed workload to stay Ready during the retry: %+v, %+v", result, condition)
+			}
+		})
+	}
+}
+
 func TestReconciledSandboxCatalogOutageStillHolds(t *testing.T) {
 	for _, change := range []string{
 		"deadline", "stale verification", "missing Sandbox evidence", "Agent generation", "Team routers", "policy limits",
