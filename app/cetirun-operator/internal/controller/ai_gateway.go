@@ -741,6 +741,9 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 	models := aiGatewayKeyModels(groups)
 	teamID, userID, err := r.ensureAIGatewayOwner(ctx, client, instance, false)
 	if err != nil {
+		if grant.policyBound && status.KeyID != "" {
+			err = &gatewayReadError{err: err, desiredModels: models}
+		}
 		return aiGatewayDegraded(instance, "GatewayOwnerFailed", err)
 	}
 	value, err := r.ensureAIGatewayKeySecret(ctx, instance, false)
@@ -758,6 +761,9 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 	token := aigateway.Token(value)
 	key, err := client.GetKey(ctx, token)
 	if err != nil {
+		if grant.policyBound {
+			err = &gatewayReadError{err: err, keyRead: true}
+		}
 		return aiGatewayDegraded(instance, "GatewayUnavailable", err)
 	}
 	createdCetiAdminKey := key == nil && status.KeyID == "" && grant.cetiAdminModel != ""
@@ -867,16 +873,25 @@ func (r *AgentReconciler) reconcileAIGateway(ctx context.Context, instance *ceti
 			return aiGatewayDegraded(instance, "KeyLimitsUpdateFailed", err)
 		}
 	}
+	matchesGrant := func(key *aigateway.Key) bool {
+		return key != nil && key.Alias == status.KeyAlias && key.TeamID == teamID && key.UserID == userID &&
+			slices.Equal(sortedCopy(key.Models), models) && aiGatewayKeyLimitsMatch(key, grant) &&
+			(!grant.policyBound || (key.MaxBudget != nil && math.Abs(*key.MaxBudget-grant.budget) <= 0.0000001 && key.BudgetDuration == aiGatewayBudgetDuration))
+	}
 	// Management responses are not enforcement evidence. Re-read the stored
 	// key after every create/update and reject drift before exposing the
 	// workload as routed.
+	previous := key
 	key, err = client.GetKey(ctx, token)
 	if err != nil {
+		// This is a second read without a write only if the original key
+		// already had the entire grant and allowed routes.
+		if grant.policyBound && matchesGrant(previous) && !previous.Blocked && aigateway.KeyRoutesCurrent(previous.AllowedRoutes) {
+			err = &gatewayReadError{err: err, keyRead: true}
+		}
 		return aiGatewayDegraded(instance, "GatewayUnavailable", err)
 	}
-	if key == nil || key.Alias != status.KeyAlias || key.TeamID != teamID || key.UserID != userID ||
-		!slices.Equal(sortedCopy(key.Models), models) || !aiGatewayKeyLimitsMatch(key, grant) ||
-		(grant.policyBound && (key.MaxBudget == nil || math.Abs(*key.MaxBudget-grant.budget) > 0.0000001 || key.BudgetDuration != aiGatewayBudgetDuration)) {
+	if !matchesGrant(key) {
 		return aiGatewayDegraded(instance, "KeyReadbackMismatch", fmt.Errorf("the AI Gateway key does not match its resolved grant"))
 	}
 	if createdCetiAdminKey && (key.MaxBudget == nil || math.Abs(*key.MaxBudget-grant.budget) > 0.0000001 || key.BudgetDuration != aiGatewayBudgetDuration) {

@@ -803,11 +803,12 @@ func (r *AgentReconciler) refreshAIGatewayCatalogForGrant(ctx context.Context, c
 	defer catalog.refreshMu.Unlock()
 	deployments, err := client.ListModels(ctx)
 	if err != nil {
-		return fmt.Errorf("list AI Gateway models for Policy grant: %w", err)
+		return fmt.Errorf("list AI Gateway models for Policy grant: %w", &gatewayReadError{err: err})
 	}
 	blockUnpriced, err := client.BlockUnpricedModels(ctx)
 	if err != nil {
-		return fmt.Errorf("read AI Gateway pricing policy for Policy grant: %w", err)
+		return fmt.Errorf("read AI Gateway pricing policy for Policy grant: %w",
+			&gatewayReadError{err: err, listedGroups: trustedManagedModelGroups(deployments)})
 	}
 	if r.holdAIGatewayCatalog(ctx, deployments, blockUnpriced, time.Now()) {
 		// While the Gateway rolls out, the grant uses the view of the last

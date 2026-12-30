@@ -396,6 +396,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// immutable owner/Team/policy binding before any Sandbox or workload
 	// recovery can make compute available.
 	policy, err := r.reconcilePolicy(ctx, instance)
+	if policy.gatewayRetryAfter > 0 {
+		return ctrl.Result{RequeueAfter: policy.gatewayRetryAfter}, nil
+	}
 	if policy.dependencyUnavailable {
 		if reconciledSandbox && instance.Spec.Suspended && policy.identityPending {
 			// Shutdown and revocation were verified above. A new identity is
@@ -974,7 +977,26 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		}
 		return r.gatewayRuntimeWaiting(ctx, instance, "AIGatewayRequired")
 	}
+	// The Gateway can become unavailable after the first policy check, while
+	// verifying the key or rechecking policy before publishing ingress.
+	gatewayReadFailure := func(cause error) (ctrl.Result, bool, error) {
+		read := r.gatewayReadOutage(instance, cause)
+		if read == nil {
+			return ctrl.Result{}, false, nil
+		}
+		delay, waitErr := r.retryGatewayOutage(ctx, instance, read)
+		if delay > 0 {
+			prerequisitesComplete = true
+			return ctrl.Result{RequeueAfter: delay}, true, nil
+		}
+		policyErr := r.recordPolicy(ctx, instance, nil, policyDependency("verify AI Gateway grant: %w", cause))
+		result, holdErr := r.holdPolicyDependencyUnavailable(ctx, instance)
+		return result, true, stderrors.Join(waitErr, policyErr, holdErr)
+	}
 	if err := r.reconcileAIGateway(ctx, instance, chartSupported); err != nil {
+		if result, handled, waitErr := gatewayReadFailure(err); handled {
+			return result, waitErr
+		}
 		logger.Error(err, "AI Gateway virtual key reconciliation failed", "instance", instance.Name)
 		_ = r.updateStatus(ctx, instance)
 		if !r.aiGatewayRouted(instance) && !instance.Spec.Suspended {
@@ -1001,6 +1023,10 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// projection is verified. Any workload that was already exposed is fenced
 	// by the early reprojection hold above.
 	policy, err = r.reconcilePolicy(ctx, instance)
+	if policy.gatewayRetryAfter > 0 {
+		prerequisitesComplete = true
+		return ctrl.Result{RequeueAfter: policy.gatewayRetryAfter}, nil
+	}
 	if policy.dependencyUnavailable {
 		result, holdErr := r.holdPolicyDependencyUnavailable(ctx, instance)
 		return result, stderrors.Join(err, holdErr)
@@ -1372,6 +1398,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	if commonCustom {
 		if err := r.configureReconciledCustomRuntime(ctx, instance, prepared); err != nil {
+			if result, handled, waitErr := gatewayReadFailure(err); handled {
+				return result, waitErr
+			}
 			logger.Error(err, "Common Custom access configuration failed", "alias", alias)
 			setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionReady,
 				metav1.ConditionFalse, "CustomAccessUnavailable", err.Error())
@@ -1386,6 +1415,9 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		//   if err != nil { return r.failWith(ctx, instance, "VirtualServiceFailed", err.Error()) }
 		logger.V(1).Info("Ensuring VirtualService", "alias", alias)
 		if result, err := r.ensureVirtualService(ctx, instance); err != nil {
+			if result, handled, waitErr := gatewayReadFailure(err); handled {
+				return result, waitErr
+			}
 			logger.Error(err, "VirtualService creation/update failed (best-effort)", "alias", alias)
 			setCondition(&instance.Status.Conditions, cetirunv1alpha1.ConditionIngressReady,
 				metav1.ConditionFalse, "VirtualServiceFailed", err.Error())

@@ -296,25 +296,28 @@ RUN npm config set registry "${NPM_REGISTRY}" && \
 # Add narrowly scoped CVE overrides here only when pinned upstreams still need them.
 COPY --chown=vibe:vibe configs/cve-overrides.json /usr/local/share/npm-global/lib/package.json
 
-# Install common npm global tools from the shared dependency-policy package root.
-# Uses local install (not -g) so npm respects any future overrides.
-# Pin Codex to avoid prerelease platform-package resolution changes breaking image builds.
+# Install locally to apply the shared overrides. Pin Codex to avoid prerelease
+# platform packages. Rebuild in the install layer so hard links survive export.
+# Later npm installs restore missing OpenCode packages. Keep both x64 packages
+# and share identical binaries before the installer selects one.
 ARG CODEX_VERSION=0.160.1
 ARG OPENCODE_VERSION=1.18.35
 RUN mkdir -p /usr/local/share/npm-global/bin && \
     cd /usr/local/share/npm-global/lib && \
     npm install --save-exact @openai/codex@${CODEX_VERSION} opencode-ai@${OPENCODE_VERSION} && \
+    x64=node_modules/opencode-linux-x64/bin/opencode && \
+    baseline=node_modules/opencode-linux-x64-baseline/bin/opencode && \
+    if cmp -s "$x64" "$baseline"; then ln -f "$x64" "$baseline"; fi && \
+    npm install-scripts approve opencode-ai && \
+    npm rebuild opencode-ai && \
     for b in node_modules/.bin/*; do \
       [ -L "$b" ] && ln -sf "$(readlink -f "$b")" /usr/local/share/npm-global/bin/$(basename "$b"); \
     done && \
+    codex_home=$(mktemp -d "$HOME/.codex-check.XXXXXX") && \
+    test "$(CODEX_HOME="$codex_home" codex --version)" = "codex-cli ${CODEX_VERSION}" && \
+    rm -rf "$codex_home" && \
+    test "$(opencode --version)" = "${OPENCODE_VERSION}" && \
     npm cache clean --force
-
-# npm blocks undeclared lifecycle scripts. OpenCode's reviewed
-# postinstall selects and verifies the already-installed target-platform binary.
-RUN cd /usr/local/share/npm-global/lib && \
-    npm install-scripts approve opencode-ai && \
-    npm rebuild opencode-ai && \
-    test "$(opencode --version)" = "${OPENCODE_VERSION}"
 
 # Keep uv outside persistent HOME so existing instances use the image's version.
 USER root
@@ -334,6 +337,8 @@ ARG CLAUDE_CODE_VERSION=2.1.292
 RUN mkdir -p /usr/local/share/npm-global/bin && \
     cd /usr/local/share/npm-global/lib && \
     npm install --save-exact @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && \
+    npm install-scripts approve @anthropic-ai/claude-code && \
+    npm rebuild @anthropic-ai/claude-code && \
     for b in node_modules/.bin/*; do \
       [ -L "$b" ] && ln -sf "$(readlink -f "$b")" /usr/local/share/npm-global/bin/$(basename "$b"); \
     done && \
@@ -342,11 +347,7 @@ RUN mkdir -p /usr/local/share/npm-global/bin && \
       jq '. + {"hasCompletedOnboarding": true}' ~/.claude.json > /tmp/claude.json && mv /tmp/claude.json ~/.claude.json; \
     else \
       echo '{"hasCompletedOnboarding": true}' > ~/.claude.json; \
-    fi
-
-RUN cd /usr/local/share/npm-global/lib && \
-    npm install-scripts approve @anthropic-ai/claude-code && \
-    npm rebuild @anthropic-ai/claude-code && \
+    fi && \
     claude --version | grep -F "${CLAUDE_CODE_VERSION}"
 
 # Create config directories and symlink shared skills for opencode and codex

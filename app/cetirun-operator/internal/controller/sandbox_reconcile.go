@@ -649,6 +649,13 @@ func (r *AgentReconciler) prepareReconciledSandbox(ctx context.Context, agent *a
 	if err != nil {
 		return nil, err
 	}
+	if agent.Spec.SharedModelsEnabled() && sandboxGatewayProjectionReady(agent) {
+		inputs, err := r.sandboxGatewayInputs(agent, attempt.team)
+		if err != nil {
+			return nil, err
+		}
+		desired.Annotations[sandboxGatewayInputsAnnotation] = inputs
+	}
 	unobserved := !slices.ContainsFunc(expected.Workloads, func(workload w.RenderedWorkload) bool {
 		return workload.Identity.UID != ""
 	})
@@ -898,6 +905,10 @@ func (r *AgentReconciler) reconciledSandboxApplied(ctx context.Context, agent *a
 	if err != nil {
 		return false, err
 	}
+	return r.reconciledSandboxMatches(ctx, agent, expected)
+}
+
+func (r *AgentReconciler) reconciledSandboxMatches(ctx context.Context, agent *api.Agent, expected w.ReconcileExpectation) (bool, error) {
 	if expected.IdentityServiceAccount != nil {
 		state := &corev1.ConfigMap{}
 		if err := r.customReader().Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace,
@@ -928,6 +939,7 @@ func (r *AgentReconciler) reconciledSandboxApplied(ctx context.Context, agent *a
 	}
 	for _, desired := range expected.Workloads {
 		key := client.ObjectKey{Namespace: expected.Namespace.Name, Name: desired.Identity.Name}
+		var err error
 		var object client.Object
 		var replicas *int32
 		var template corev1.PodTemplateSpec
