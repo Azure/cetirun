@@ -675,3 +675,119 @@ func TestAIGatewayChartBindsTheHermesKeyToAnotherVariable(t *testing.T) {
 		})
 	}
 }
+
+func TestAIGatewayModelChangesKeepPodTemplateChecksum(t *testing.T) {
+	cloneMap := func(src map[string]any) map[string]any {
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dst map[string]any
+		if err := json.Unmarshal(raw, &dst); err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+	podTemplate := func(t *testing.T, rendered map[string]string) corev1.PodTemplateSpec {
+		t.Helper()
+		sts := &appsv1.StatefulSet{}
+		if err := yaml.Unmarshal([]byte(rendered["cetirun/templates/statefulset.yaml"]), sts); err != nil {
+			t.Fatal(err)
+		}
+		return sts.Spec.Template
+	}
+
+	for _, agentType := range []string{"openclaw", "hermes"} {
+		for _, renderer := range []struct {
+			name   string
+			render func(*testing.T, map[string]any) (map[string]string, error)
+		}{{"standalone", renderStandalone}, {"prepared", renderAIGateway}} {
+			t.Run(agentType+"/"+renderer.name, func(t *testing.T) {
+				base := aiGatewayInput(agentType, "openai")
+				base["secrets"].(map[string]any)["model"] = "shared-a"
+				base["aiGateway"] = map[string]any{
+					"enabled": true, "keySecretName": "ai-gateway-virtual-key", "keySecretKey": "api-key",
+					"models": []any{
+						map[string]any{"id": "shared-a", "name": "Shared A", "contextWindow": 128000, "maxTokens": 8192},
+					},
+					"visionModels":     []any{"shared-a"},
+					"reasoningModels":  []any{},
+					"reasoningEfforts": map[string]any{},
+					"copilotProxy": map[string]any{
+						"enabled": true, "image": "registry.example.com/cetirun-ai-gateway:1.0.0",
+						"masterKeySecretName": "ai-gateway-copilot-proxy", "tokenSecretName": "github-copilot-token",
+						"signInGeneration": "0123456789abcdef0123456789abcdef",
+					},
+					"hermes": map[string]any{"keyEnv": "CETIRUN_GATEWAY_API_KEY"},
+				}
+
+				beforeRender, err := renderer.render(t, cloneMap(base))
+				if err != nil {
+					t.Fatal(err)
+				}
+				beforeTemplate := podTemplate(t, beforeRender)
+				beforeChecksum := beforeTemplate.Annotations["checksum/config"]
+				if beforeChecksum == "" {
+					t.Fatal("missing checksum/config annotation")
+				}
+
+				// Simulate Copilot sign-in adding models, capabilities, new sign-in generation,
+				// and the owner switching the default model.
+				liveChanged := cloneMap(base)
+				liveChanged["secrets"].(map[string]any)["model"] = "copilot-claude"
+				gw := liveChanged["aiGateway"].(map[string]any)
+				gw["models"] = []any{
+					map[string]any{"id": "shared-a", "name": "Shared A", "contextWindow": 64000, "maxTokens": 4096},
+					map[string]any{"id": "copilot-claude", "name": "Copilot Claude", "contextWindow": 200000, "maxTokens": 16384},
+				}
+				gw["visionModels"] = []any{"shared-a", "copilot-claude"}
+				gw["reasoningModels"] = []any{"copilot-claude"}
+				gw["reasoningEfforts"] = map[string]any{"copilot-claude": []any{"low", "medium", "high"}}
+				gw["copilotProxy"].(map[string]any)["signInGeneration"] = "fedcba9876543210fedcba9876543210"
+				gw["copilotProxy"].(map[string]any)["responsesModels"] = []any{"copilot-claude"}
+
+				afterRender, err := renderer.render(t, liveChanged)
+				if err != nil {
+					t.Fatal(err)
+				}
+				afterTemplate := podTemplate(t, afterRender)
+				if !reflect.DeepEqual(beforeTemplate, afterTemplate) {
+					t.Fatalf("live model/Copilot changes must not alter the Agent Pod template:\nbefore checksum=%s\nafter  checksum=%s",
+						beforeChecksum, afterTemplate.Annotations["checksum/config"])
+				}
+				if beforeRender["cetirun/templates/configmap.yaml"] == afterRender["cetirun/templates/configmap.yaml"] {
+					t.Fatal("the ConfigMap itself must still render the updated model list and default model")
+				}
+
+				// Static startup settings must still roll the Agent Pod via checksum/config.
+				endpointChanged := cloneMap(base)
+				endpointChanged["secrets"].(map[string]any)["apiBase"] = "http://other-gateway.cetirun-system.svc.cluster.local:4000/v1"
+				endpointRender, err := renderer.render(t, endpointChanged)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if podTemplate(t, endpointRender).Annotations["checksum/config"] == beforeChecksum {
+					t.Fatal("changing secrets.apiBase must change checksum/config")
+				}
+
+				userConfigChanged := cloneMap(base)
+				if agentType == "hermes" {
+					userConfigChanged["hermes"].(map[string]any)["config"] = map[string]any{
+						"model_overrides": map[string]any{"custom": map[string]any{"_default": map[string]any{"context_window": 32000}}},
+					}
+				} else {
+					userConfigChanged["openclaw"] = map[string]any{
+						"config": map[string]any{"browser": map[string]any{"headless": true}},
+					}
+				}
+				userRender, err := renderer.render(t, userConfigChanged)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if podTemplate(t, userRender).Annotations["checksum/config"] == beforeChecksum {
+					t.Fatalf("changing user %s config must change checksum/config", agentType)
+				}
+			})
+		}
+	}
+}

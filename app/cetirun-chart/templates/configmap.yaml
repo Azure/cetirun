@@ -5,11 +5,16 @@ metadata:
   labels:
     {{- include "cetirun.labels" . | nindent 4 }}
 data:
+  {{- $agentType := include "cetirun.agent.type" . }}
   {{- if .Values.cetiadmin.enabled }}
   cetiadmin-runtime.json: {{ .Values.cetiadmin.runtimeConfig | fromJson | toJson | quote }}
   cetiadmin-kubeconfig.json: {{ .Values.cetiadmin.kubeconfig | fromJson | toJson | quote }}
   hermes-entrypoint.sh: |
 {{ .Files.Get "agents/hermes/bootstrap/hermes-entrypoint.sh" | indent 4 }}
+  {{- end }}
+  {{- if ne $agentType "custom" }}
+  model-config-sync.py: |
+{{ .Files.Get "configs/model-config-sync.py" | indent 4 }}
   {{- end }}
   {{- if (.Values.sandboxWorkload | default dict).egressSNI }}
   proxy-health.cjs: |

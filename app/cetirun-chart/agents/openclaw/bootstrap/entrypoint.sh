@@ -10,6 +10,8 @@ else
   export TTYD_BIND_ARGS=""
 fi
 
+export OPENCLAW_CONFIG_PATH="${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR:-/home/vibe/.openclaw}/openclaw.json}"
+
 # On NFS, OpenClaw cannot use WAL, so a gateway that is killed during a write
 # leaves a hot rollback journal. OpenClaw reads its credentials through a read-only
 # connection, which cannot roll back, and every later start fails. Open these
@@ -66,6 +68,22 @@ stdout_logfile_maxbytes=0
 stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 EOF
+
+if [ -f /etc/cetirun/model-config-sync.py ]; then
+  cat >> /tmp/supervisord.conf << 'SYNC_EOF'
+
+[program:model-config-sync]
+command=python3 -I /etc/cetirun/model-config-sync.py --agent-type openclaw --source /etc/cetirun/openclaw.json --target "%(ENV_OPENCLAW_CONFIG_PATH)s"
+priority=45
+autorestart=true
+stopasgroup=true
+killasgroup=true
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+SYNC_EOF
+fi
 
 if [ "${TTYD_ENABLED}" = "true" ]; then
   # Improve ttyd+vim copy/paste UX by disabling vim mouse capture by default.

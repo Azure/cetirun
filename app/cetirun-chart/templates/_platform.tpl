@@ -74,7 +74,7 @@ annotations:
   cetirun.microsoft.com/model-revision: {{ $bindings.model.revision | quote }}
   cetirun.microsoft.com/context-revision: {{ $bindings.context.revision | quote }}
   {{- else }}
-  checksum/config: {{ include (print .Template.BasePath "/configmap.yaml") . | sha256sum }}
+  checksum/config: {{ include "cetirun.platform.configChecksum" . }}
   checksum/secret: {{ include (print .Template.BasePath "/secret.yaml") . | sha256sum }}
   {{- end }}
   {{- $annotations := deepCopy (.Values.podAnnotations | default dict) }}
