@@ -21,6 +21,10 @@ import (
 
 var ErrCustomContextMountUnsupported = errors.New("does not support spec.agent.contextMountPath")
 
+func SupportsCustomContextMount(chrt *chart.Chart) bool {
+	return chrt.Metadata.Annotations["cetirun.microsoft.com/custom-context-mount-path"] == "v1"
+}
+
 func prepareCustomChart(chrt *chart.Chart, input map[string]any, request AgentRequest, validateRender bool) (*PreparedRelease, error) {
 	if len(chrt.CRDObjects()) != 0 {
 		return nil, fmt.Errorf("Custom charts cannot contain CRDs")

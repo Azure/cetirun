@@ -225,7 +225,8 @@ sandboxAdmission:
   # tls.key. The certificate must cover cetirun-sandbox-admission.<namespace>.svc.
   # This chart does not issue certificates or install cert-manager.
   tlsSecretName: ""
-  # -- Optional chart-read-only dockerconfigjson Secret for native built-in image updates.
+  # -- Optional chart-read-only dockerconfigjson Secret for Sandbox admission
+  # checks of built-in image updates and Custom context mounts.
   # Admission does not inherit the Operator's acrDockerSecret or Agent pull credentials.
   chartPullSecretName: ""
   # -- Base64-encoded PEM CA bundle supplied by the platform issuer. Required

@@ -85,7 +85,7 @@ func main() {
 	flag.StringVar(&cetiAdminHook.ExpectedConfigHash, "cetiadmin-config-hash", "", "SHA256 of the hook's rendered config.json.")
 	flag.DurationVar(&cetiAdminHook.Timeout, "cetiadmin-timeout", 10*time.Minute, "CetiAdmin lifecycle hook deadline.")
 	flag.StringVar(&admissionCertDir, "admission-cert-dir", "", "Directory containing platform-issued tls.crt and tls.key for Sandbox admission.")
-	flag.StringVar(&admissionChartCredentials, "admission-chart-credentials", "", "Optional chart-read-only registry credential file for native image updates.")
+	flag.StringVar(&admissionChartCredentials, "admission-chart-credentials", "", "Optional read-only chart registry credential file for Sandbox image and context mount checks.")
 	flag.IntVar(&admissionPort, "admission-port", 9443, "Sandbox admission HTTPS port.")
 	flag.StringVar(&admissionPodStateNamespace, "admission-pod-state-namespace", "", "Protected controller state namespace for optional Sandbox Pod admission.")
 	flag.DurationVar(&admissionPodTimeout, "admission-pod-timeout", sandboxadmission.DefaultPodRequestTimeout, "Total Sandbox admission validation budget; must be shorter than the API-server webhook timeout.")
@@ -173,6 +173,9 @@ func main() {
 			chartClient := helmclient.NewClient(chartRef)
 			options.ImageProfile = func(ctx context.Context, version, kind string) (agents.Profile, error) {
 				return chartClient.ReadImageProfile(ctx, version, kind, chartRegistry, admissionChartCredentials)
+			}
+			options.ContextMountSupport = func(ctx context.Context, version string) (bool, error) {
+				return chartClient.ReadCustomContextMountSupport(ctx, version, admissionChartCredentials)
 			}
 		}
 		if err := sandboxadmission.Run(ctrl.SetupSignalHandler(), ctrl.GetConfigOrDie(), config, options); err != nil {

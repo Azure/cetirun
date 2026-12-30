@@ -1540,13 +1540,17 @@ version settings to check. A network failure still returns a retryable error.
 A version-only upgrade still uses the Operator's deployed-image check.
 Policy changes, suspension and deletion do not depend on this registry lookup.
 
+For Custom Sandbox Agents, admission also checks the target chart before it
+saves a new `spec.agent.contextMountPath` or a version change that retains the
+path. Clearing the path does not require a registry lookup.
+
 The admission Pods need HTTPS access to the configured runtime chart registry
-for these image updates. For a private chart, set
+for these checks. For a private chart, set
 `sandboxAdmission.chartPullSecretName` to a chart-read-only Docker registry
 Secret in the Operator namespace. Admission does not inherit
 `acrDockerSecret` or any Agent's image pull credentials.
 If the configured Secret or its `.dockerconfigjson` key is missing, the webhook
-can still start. Image lookups fail until the projected file supplies a
+can still start. Chart lookups fail until the projected file supplies a
 credential for the chart registry. The serving TLS Secret remains required.
 The webhook reads one Helm chart layer, not the Agent image. Its limits are
 64 KiB for the OCI manifest, 4 MiB for the compressed chart and 8 MiB

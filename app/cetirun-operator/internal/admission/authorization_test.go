@@ -474,6 +474,63 @@ func TestNativeControllerImageUpgradeKeepsAuthorizationBoundaries(t *testing.T) 
 	}
 }
 
+func TestCustomContextMountChecksTargetChartBeforeUpdate(t *testing.T) {
+	f := assignedFixture(t)
+	f.handler.config.NativeExecution = true
+	f.policy.Spec.Harnesses.Allowed = []api.AgentType{api.AgentTypeCustom}
+	if err := f.client.Update(t.Context(), f.policy); err != nil {
+		t.Fatal(err)
+	}
+	f.agent.Spec.Agent = api.HarnessSpec{Type: api.AgentTypeCustom, Image: ptr.To("registry.example.com/worker@sha256:" + strings.Repeat("a", 64))}
+	f.agent.Spec.GatewayTokenSecretRef = ""
+	f.agent.Spec.Helm.Version = "1.0.0"
+	stampFixtureAuthorization(t, f)
+	update := func(old, next *api.Agent, caller string) admission.Response {
+		return f.handler.Validate(t.Context(), requestFor(t, admissionv1.Update, next, old, caller))
+	}
+	reads := 0
+	f.handler.ContextMountSupport = func(_ context.Context, version string) (bool, error) {
+		reads++
+		return version == "2.0.0", nil
+	}
+	next := f.agent.DeepCopy()
+	next.Spec.Agent.ContextMountPath = "/opt/example/context"
+	requireResponse(t, update(f.agent, next, "member"), false, "upgrade the pinned chart")
+	next.Spec.Helm.Version = "2.0.0"
+	requireResponse(t, update(f.agent, next, "member"), true, "")
+	downgrade := next.DeepCopy()
+	downgrade.Spec.Helm.Version = "1.0.0"
+	requireResponse(t, update(next, downgrade, "administrator"), false, "spec.agent.contextMountPath")
+	if reads != 3 {
+		t.Fatalf("expected one chart read per change, got %d", reads)
+	}
+
+	f.handler.ContextMountSupport = func(context.Context, string) (bool, error) {
+		reads++
+		return false, errors.New("synthetic registry failure")
+	}
+	move := next.DeepCopy()
+	move.Spec.Agent.ContextMountPath = "/opt/another"
+	response := update(next, move, "member")
+	requireResponse(t, response, false, "dependencies are unavailable")
+	if response.Result.Code != http.StatusServiceUnavailable {
+		t.Fatal("registry outage must be retryable")
+	}
+	requireResponse(t, update(next, move, "outsider"), false, "")
+	clear := next.DeepCopy()
+	clear.Spec.Agent.ContextMountPath = ""
+	requireResponse(t, update(next, clear, "member"), true, "")
+	unrelated := next.DeepCopy()
+	unrelated.Spec.User.DisplayName = "Updated"
+	requireResponse(t, update(next, unrelated, "member"), true, "")
+	suspend := next.DeepCopy()
+	suspend.Spec.Suspended = true
+	requireResponse(t, update(next, suspend, "member"), true, "")
+	if reads != 4 {
+		t.Fatal("unauthorized, unrelated, clearing or shutdown writes read the registry")
+	}
+}
+
 func TestNativeExplicitImageUpdateRequiresTargetProfile(t *testing.T) {
 	for _, kind := range []api.AgentType{api.AgentTypeHermes, api.AgentTypeOpenClaw} {
 		t.Run(string(kind), func(t *testing.T) {

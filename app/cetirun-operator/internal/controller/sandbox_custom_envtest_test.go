@@ -141,6 +141,34 @@ func TestCommonCustomAPIServer(t *testing.T) {
 	testCommonCustomAPIServer(t, false)
 }
 
+func TestCommonCustomUnsupportedContextMountAPIServer(t *testing.T) {
+	for _, backend := range []api.SandboxType{api.SandboxKata, api.SandboxContainer} {
+		t.Run(string(backend), func(t *testing.T) {
+			h := newNativeStartAPIHarnessWithRuntime(t, true, true, corev1.ReadWriteOnce, "custom", backend, nil)
+			delete(h.localHelm.chart.Metadata.Annotations, "cetirun.microsoft.com/custom-context-mount-path")
+			h = readyReconciledPolicyIdentityHarness(t, h)
+			before, workload, pod := h.current(t), h.workload(t), h.pod(t)
+			if ptr.Deref(workload.Spec.Replicas, 0) != 1 || workload.Status.ReadyReplicas != 1 {
+				t.Fatal("expected a running Custom Agent on the earlier chart")
+			}
+
+			next := before.DeepCopy()
+			next.Spec.Agent.ContextMountPath = "/opt/example/context"
+			err := h.member.Patch(h.ctx, next, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "spec.agent.contextMountPath") {
+				t.Fatalf("expected admission to reject the unsupported context path, got %v", err)
+			}
+			h.reconcileOK(t)
+			after, current := h.current(t), h.workload(t)
+			if after.Generation != before.Generation || after.Spec.Agent.ContextMountPath != "" || after.Status.Phase != api.PhaseReady ||
+				current.UID != workload.UID || ptr.Deref(current.Spec.Replicas, 0) != 1 || current.Status.ReadyReplicas != 1 ||
+				h.pod(t).UID != pod.UID {
+				t.Fatal("rejected context change did not preserve the running Agent and Pod")
+			}
+		})
+	}
+}
+
 func TestCommonCustomObservedSNIAPIServer(t *testing.T) {
 	testCommonCustomAPIServer(t, true)
 }

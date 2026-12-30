@@ -18,6 +18,7 @@ import (
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents/builtin"
 	"github.com/Masterminds/semver/v3"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/registry"
 	"oras.land/oras-go/v2"
@@ -40,20 +41,34 @@ func (profileTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-// ReadImageProfile inspects only the operator-selected OCI repository. The
-// admission process has a read-only filesystem and must not read Helm release
-// Secrets, render a chart, or contact the image registry supplied by a caller.
 func (c *Client) ReadImageProfile(ctx context.Context, version, kind, imageRegistry, credentialsFile string) (agents.Profile, error) {
-	var empty agents.Profile
+	harness, err := builtin.NewRegistry().Lookup(kind)
+	if err != nil {
+		return agents.Profile{}, err
+	}
+	chrt, err := c.readAdmissionChart(ctx, version, credentialsFile)
+	if err != nil {
+		return agents.Profile{}, err
+	}
+	return loadRuntimeProfile(chrt, harness.Describe(), imageRegistry)
+}
+
+func (c *Client) ReadCustomContextMountSupport(ctx context.Context, version, credentialsFile string) (bool, error) {
+	chrt, err := c.readAdmissionChart(ctx, version, credentialsFile)
+	if err != nil {
+		return false, err
+	}
+	return SupportsCustomContextMount(chrt), nil
+}
+
+// Admission reads only the operator-selected OCI repository. It cannot render
+// a chart, read Helm release Secrets, or contact a caller's image registry.
+func (c *Client) readAdmissionChart(ctx context.Context, version, credentialsFile string) (*chart.Chart, error) {
 	if version == "" {
 		version = c.chartRef.Version
 	}
 	if _, err := semver.StrictNewVersion(version); err != nil || len(version) > 128 {
-		return empty, agents.ErrImageProfileVersion
-	}
-	harness, err := builtin.NewRegistry().Lookup(kind)
-	if err != nil {
-		return empty, err
+		return nil, agents.ErrImageProfileVersion
 	}
 	ctx, cancel := context.WithTimeout(ctx, chartInspectionTimeout)
 	defer cancel()
@@ -61,23 +76,23 @@ func (c *Client) ReadImageProfile(ctx context.Context, version, kind, imageRegis
 	ref := strings.ReplaceAll(strings.TrimPrefix(c.ChartIdentity(version), "oci://"), "+", "_")
 	repo, err := remote.NewRepository(ref)
 	if err != nil {
-		return empty, fmt.Errorf("invalid configured chart repository")
+		return nil, fmt.Errorf("invalid configured chart repository")
 	}
 	client := &auth.Client{Client: &http.Client{Transport: profileTransport{}}}
 	if credentialsFile != "" {
 		store, err := credentials.NewStore(credentialsFile, credentials.StoreOptions{})
 		if err != nil {
-			return empty, agents.ErrImageProfileCredential
+			return nil, agents.ErrImageProfileCredential
 		}
 		// ORAS treats a missing file as an empty store. Require the configured
 		// credential even when the registry would serve the chart anonymously.
 		host := repo.Reference.Registry
 		credential, err := store.Get(ctx, credentials.ServerAddressFromRegistry(host))
 		if ctx.Err() != nil {
-			return empty, ctx.Err()
+			return nil, ctx.Err()
 		}
 		if err != nil || credential == auth.EmptyCredential {
-			return empty, agents.ErrImageProfileCredential
+			return nil, agents.ErrImageProfileCredential
 		}
 		client.Credential = auth.StaticCredential(host, credential)
 	}
@@ -85,13 +100,13 @@ func (c *Client) ReadImageProfile(ctx context.Context, version, kind, imageRegis
 	repo.MaxMetadataBytes = maxProfileManifest
 	archive, err := profileArchive(ctx, repo, repo.Reference.Reference)
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	chrt, err := loader.LoadArchive(bytes.NewReader(archive))
 	if err != nil || chrt.Metadata == nil || chrt.Name() != "cetirun" || chrt.Metadata.Version != version {
-		return empty, fmt.Errorf("native image profile chart metadata does not match the selected version")
+		return nil, fmt.Errorf("runtime chart metadata does not match the selected version")
 	}
-	return loadRuntimeProfile(chrt, harness.Describe(), imageRegistry)
+	return chrt, nil
 }
 
 // Bound the bytes verified and expanded on an admission request. Only the

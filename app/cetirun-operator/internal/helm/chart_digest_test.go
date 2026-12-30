@@ -114,6 +114,38 @@ func TestRuntimeChartDigestSurvivesTagReplacement(t *testing.T) {
 	}
 }
 
+func TestAdmissionCustomContextUsesSelectedChart(t *testing.T) {
+	repo, _ := newCacheRegistry(t, "1.0.0")
+	server := httptest.NewTLSServer(repo.server.Config.Handler)
+	defer server.Close()
+	previous := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = previous }()
+
+	chrt := testChart(t)
+	chrt.Metadata.Version = "2.0.0"
+	file, err := chartutil.Save(chrt, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := repo.addChart("2.0.0", archive)
+	repo.addChart("2.0.0", cacheChartArchive(t, "2.0.0", "replacement"))
+	client := NewClient(ChartReference{
+		RepoURL: "oci://" + strings.TrimPrefix(server.URL, "https://") + "/helm/cetirun",
+		Version: "2.0.0", Digest: pin,
+	})
+	for _, version := range []string{"1.0.0", "2.0.0", ""} {
+		supported, err := client.ReadCustomContextMountSupport(t.Context(), version, "")
+		if err != nil || supported != (version != "1.0.0") {
+			t.Fatalf("version %q: context mount support = %v, error = %v", version, supported, err)
+		}
+	}
+}
+
 func TestAdmissionProfileReadsOnlyAnUnambiguousBoundedChartLayer(t *testing.T) {
 	store := memory.New()
 	ctx := t.Context()

@@ -72,21 +72,23 @@ func (c CetiAdminConfig) administrator(user authenticationv1.UserInfo) bool {
 }
 
 type CetiAdminHandler struct {
-	reader client.Reader
-	config Config
+	reader     client.Reader
+	config     Config
+	governance *Handler
 }
 
 func NewCetiAdminHandler(reader client.Reader, config Config) (*CetiAdminHandler, error) {
 	if reader == nil || config.CetiAdmin == nil {
 		return nil, fmt.Errorf("CetiAdmin admission requires a reader and a configuration source")
 	}
-	if err := config.Validate(); err != nil {
-		return nil, err
-	}
 	copy := *config.CetiAdmin
 	copy.AdminUsers, copy.AdminGroups = slices.Clone(copy.AdminUsers), slices.Clone(copy.AdminGroups)
 	config.CetiAdmin = &copy
-	return &CetiAdminHandler{reader: reader, config: config}, nil
+	governance, err := NewHandler(reader, config)
+	if err != nil {
+		return nil, err
+	}
+	return &CetiAdminHandler{reader: reader, config: config, governance: governance}, nil
 }
 
 type cetiAdminSnapshot struct {
@@ -204,11 +206,7 @@ func (h *CetiAdminHandler) Validate(ctx context.Context, request admission.Reque
 	}
 	response := h.validateCetiAdminOperation(ctx, request, binding, snapshot.state)
 	if response.Allowed && request.Resource.Group == api.GroupVersion.Group && request.Resource.Resource == "agents" {
-		governance, err := NewHandler(h.reader, h.config)
-		if err != nil {
-			return admission.Denied("Agent policy validation is unavailable")
-		}
-		return governance.Validate(ctx, request)
+		return h.governance.Validate(ctx, request)
 	}
 	return response
 }

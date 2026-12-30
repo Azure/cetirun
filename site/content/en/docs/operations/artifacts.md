@@ -41,8 +41,9 @@ Check each artifact path, for MCR or a custom registry:
   runs. For a private registry, `acrDockerSecret` mounts a
   `kubernetes.io/dockerconfigjson` Secret from the operator namespace into its
   Helm client.
-- Native Sandbox admission reads the agent chart for explicit Hermes or
-  OpenClaw image changes. For a private chart, set
+- Sandbox admission reads the agent chart for explicit Hermes or OpenClaw
+  image changes. It also checks [Custom context mounts](../reference/agent-harness.md#custom-context-directory).
+  For a private chart, set
   `sandboxAdmission.chartPullSecretName` to a chart-read-only registry Secret
   in the operator namespace. Admission does not inherit `acrDockerSecret`.
   Public MCR charts do not need these credentials.
@@ -277,7 +278,7 @@ ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)
    `acrDockerSecret: acr-helm-pull` (`cetirun-operator.acrDockerSecret` in the
    platform chart). In the environment file of `make deploy`, the field is
    `platform.values.cetirun-operator.acrDockerSecret`.
-   For native Sandbox image changes, also set
+   For Sandbox image and context mount checks, also set
    `platform.values.cetirun-operator.sandboxAdmission.chartPullSecretName`
    to `acr-helm-pull` or a separate chart-read-only Secret.
    Before the current password expires, generate a new password and replace

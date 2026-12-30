@@ -31,7 +31,9 @@ import (
 )
 
 type ServerOptions struct {
-	ImageProfile      func(context.Context, string, string) (agents.Profile, error)
+	ImageProfile        func(context.Context, string, string) (agents.Profile, error)
+	ContextMountSupport func(context.Context, string) (bool, error)
+
 	CertDirectory     string
 	Host              string
 	Port              int
@@ -98,6 +100,7 @@ func Run(ctx context.Context, restConfig *rest.Config, config Config, options Se
 		return err
 	}
 	handler.imageProfile = options.ImageProfile
+	handler.ContextMountSupport = options.ContextMountSupport
 	if options.PodRequestTimeout != 0 {
 		if options.PodRequestTimeout <= 0 || options.PodRequestTimeout >= 30*time.Second {
 			return fmt.Errorf("Sandbox admission request timeout must be positive and less than 30 seconds")
@@ -111,6 +114,9 @@ func Run(ctx context.Context, restConfig *rest.Config, config Config, options Se
 		if err != nil {
 			return err
 		}
+		// CetiAdmin can change the chart version of an Agent that already has a context mount.
+		cetiAdmin.governance.ContextMountSupport = handler.ContextMountSupport
+		cetiAdmin.governance.chartReads = handler.chartReads
 		server.Register(CetiAdminValidationPath, &admission.Webhook{Handler: instrumentAdmission("cetiadmin", cetiAdmin.Validate)})
 	}
 	if options.PodStateNamespace != "" {

@@ -1049,8 +1049,7 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 				return r.waitForSkillsClaim(ctx, instance, err)
 			}
 			if stderrors.Is(err, helm.ErrCustomSkillMarketplaceUnsupported) || stderrors.Is(err, helm.ErrCustomContextMountUnsupported) {
-				// A chart upgrade is required. Reject the configuration without
-				// stopping the existing workload or blocking its key.
+				// Report an incompatible chart as a configuration error.
 				return r.rejectAgentConfig(ctx, instance, err)
 			}
 			return r.reconciledSandboxFailure(ctx, instance, err)

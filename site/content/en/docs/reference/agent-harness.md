@@ -517,6 +517,13 @@ The mount hides any image files at that path. The pinned agent chart must declar
 [upgrade the chart](../operations/agent-lifecycle.md#pin-and-update-a-chart)
 before you select a directory.
 
+For a Custom Sandbox Agent, admission checks the target chart when you set
+or change the path. It also checks a chart version change that keeps a
+separate path. If admission cannot read the chart or the chart lacks support,
+the API rejects the edit. The rejected edit does not restart the Agent.
+Clearing the path does not require this check. For private charts, see
+[Registry access](../operations/artifacts.md#registry-access).
+
 With this setting, CetiRun sets `CETIRUN_CONTEXT_ROOT` to the selected path.
 The image must read `AGENTS.md` and discover `skills/` there. It must keep
 personal instructions separate and report name conflicts without replacing
