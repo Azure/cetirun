@@ -92,7 +92,7 @@ func CheckIsolation(ctx context.Context, c client.Client, sourceNS, targetNS, de
 	if err != nil {
 		return ErrIsolation
 	}
-	cetiAdmin := cetiAdminGrants(inventory.bindings, agentByNamespace, sourceNS, targetNS)
+	cetiAdmin := cetiAdminGrants(ctx, c, inventory.bindings, agentByNamespace, sourceNS, targetNS)
 	slices.Sort(secretNames)
 	secretNames = slices.Compact(secretNames)
 	checks := []authorizationv1.ResourceAttributes{}
