@@ -547,6 +547,42 @@ npm() {
                 result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
+    def test_desktop_builder_retries_interrupted_rpm_downloads(self):
+        content = (CHART / "Dockerfile.desktop").read_text().replace("\\\n", "")
+        command = re.search(r"^RUN (.*tdnf install .*libX11-devel.*)$", content, re.MULTILINE)[1]
+        command = command.replace("/etc/tdnf/tdnf.conf", "tdnf.conf").replace("/var/cache/tdnf", "cache")
+        # tdnf 3.5.8 leaves retained RPMs in the cache even after "clean all".
+        mocks = """
+            sleep() { :; }
+            tdnf() {
+                if [ "$1" = clean ]; then return 0; fi
+                echo install
+                if [ ! -f attempted ]; then
+                    touch attempted
+                    if grep -qx 'keepcache=1' tdnf.conf; then touch cache/first.rpm; fi
+                    return 1
+                fi
+                case "$failure" in
+                    unavailable_on_retry) test -f cache/first.rpm ;;
+                    corrupt_cache) test ! -f cache/first.rpm ;;
+                    permanent) return 1 ;;
+                esac
+            }
+        """
+        for failure, attempts in (("unavailable_on_retry", 2), ("corrupt_cache", 5), ("permanent", 5)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "tdnf.conf").write_text("[main]\n")
+                (root / "cache").mkdir()
+                result = subprocess.run(
+                    ["sh", "-c", mocks + command], cwd=root, env={**os.environ, "failure": failure},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, failure != "permanent", result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["install"] * attempts)
+                if result.returncode == 0:
+                    self.assertFalse((root / "cache/first.rpm").exists())
+
     def test_desktop_xorg_server_download_uses_release_archive_and_mirror_fallback(self):
         content = (CHART / "Dockerfile.desktop").read_text()
         self.assertNotIn("gitlab.freedesktop.org/xorg/xserver", content)

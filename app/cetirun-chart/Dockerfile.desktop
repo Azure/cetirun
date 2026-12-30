@@ -15,14 +15,13 @@ ARG GIT_SHA=unknown
 ARG AZURELINUX_BASE=mcr.microsoft.com/azurelinux/base/core:3.0@sha256:1c56f09437dfc2910faad39abaaed336265d246cf183e2adb362d4cb3b881ab6
 FROM ${AZURELINUX_BASE} AS desktop-builder
 
-# Build tools and X11 development headers. Azure Linux's package endpoint can
-# intermittently return 504 responses for individual RPMs or refuse
-# connections for a minute or more, so retry a bounded number of times with a
-# growing delay after discarding cached metadata/packages. Every download in
-# this file retries the same way.
+# tdnf normally discards downloaded RPMs when a later download fails.
+# Keep them across retries, but start the last attempt with an empty
+# cache in case an RPM is corrupt or the metadata is stale.
 RUN set -eux; \
-  attempt=1; \
-  while [ "$attempt" -le 5 ]; do \
+  echo 'keepcache=1' >> /etc/tdnf/tdnf.conf; \
+  for attempt in 1 2 3 4 5; do \
+    if [ "$attempt" -eq 5 ]; then rm -rf /var/cache/tdnf; fi; \
     if tdnf install -y ca-certificates \
       gcc gcc-c++ binutils glibc-devel kernel-headers make cmake meson autoconf automake libtool pkgconf git tar xz curl gawk \
       libX11-devel libXext-devel libXrandr-devel libXinerama-devel libXfixes-devel \
@@ -34,16 +33,11 @@ RUN set -eux; \
       xorg-x11-proto-devel xorg-x11-xtrans-devel xorg-x11-font-utils \
       openssl-devel libjpeg-turbo-devel zlib-devel libgcrypt-devel \
       freetype-devel fontconfig-devel; then \
-      tdnf clean all; \
+      rm -rf /var/cache/tdnf; \
       exit 0; \
     fi; \
-    if [ "$attempt" -eq 5 ]; then \
-      exit 1; \
-    fi; \
-    tdnf clean all || true; \
-    rm -rf /var/cache/tdnf; \
+    [ "$attempt" -lt 5 ] || exit 1; \
     sleep $((attempt * 15)); \
-    attempt=$((attempt + 1)); \
   done
 
 # Build libvncserver (required by x11vnc)
