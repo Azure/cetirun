@@ -1,14 +1,135 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import base64
 import configparser
+from contextlib import redirect_stderr
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import os
 from pathlib import Path
+from queue import SimpleQueue
+import runpy
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
 CHART = Path(__file__).resolve().parents[1]
+
+
+class DesktopReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.upgrade = 101
+        self.invalid_accept = False
+        self.frame = b"\x82\x0cRFB 003.008\n"
+        self.cdp = b'{"Browser":"synthetic"}'
+        self.release = threading.Event()
+        self.close_frame = None
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path in ("/desktop/", "/json/version"):
+                    body = fixture.cdp if self.path == "/json/version" else b"<html></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if (self.path != "/desktop/websockify" or self.headers.get("Upgrade") != "websocket"
+                        or self.headers.get("Sec-WebSocket-Version") != "13"):
+                    self.send_error(400)
+                    return
+                self.close_connection = True
+                key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                digest = hashlib.sha1(key.encode("ascii"), usedforsecurity=False).digest()
+                accept = base64.b64encode(digest).decode("ascii")
+                self.send_response(fixture.upgrade)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", "invalid" if fixture.invalid_accept else accept)
+                self.end_headers()
+                if fixture.frame is None:
+                    fixture.release.wait(timeout=5)
+                else:
+                    self.wfile.write(fixture.frame)
+                    if fixture.close_frame is not None:
+                        fixture.close_frame.put(self.rfile.read(8))
+
+            def log_message(self, *_):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.release.set)
+
+    def probe(self):
+        connect = socket.create_connection
+
+        def local(address, *args, **kwargs):
+            host, port = address
+            self.assertEqual(host, "127.0.0.1")
+            if port == 5900:
+                # A direct VNC connection works even when websockify cannot forward.
+                peer, backend = socket.socketpair()
+                with backend:
+                    backend.sendall(b"RFB 003.008\n")
+                return peer
+            self.assertIn(port, (6080, 18800))
+            return connect(self.server.server_address, *args, **kwargs)
+
+        output = io.StringIO()
+        with patch("socket.create_connection", local), redirect_stderr(output), self.assertRaises(SystemExit) as result:
+            runpy.run_path(str(CHART / "configs/desktop-ingress-probe.py"), run_name="__main__")
+        self.diagnostic = output.getvalue()
+        return result.exception.code
+
+    def test_requires_valid_websocket_upgrade(self):
+        self.upgrade = 200
+        self.assertEqual(self.probe(), 1)
+        self.upgrade = 101
+        self.invalid_accept = True
+        self.assertEqual(self.probe(), 1)
+        self.assertIn("WebSocket", self.diagnostic)
+
+    def test_requires_complete_binary_vnc_banner(self):
+        for frame in (b"", b"\x88\x00", b"\x81\x0cRFB 003.008\n", b"\x82\x0cRFB ", b"\x82\x0cnot a banner"):
+            with self.subTest(frame=frame):
+                self.frame = frame
+                self.assertEqual(self.probe(), 1)
+
+    def test_stalled_forwarding_fails_before_kubelet_timeout_then_recovers(self):
+        self.frame = None
+        start = time.monotonic()
+        self.assertEqual(self.probe(), 1)
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertIn("websockify", self.diagnostic)
+        self.release.set()
+        self.frame = b"\x82\x04RFB \x82\x08003.008\n"
+        self.assertEqual(self.probe(), 0)
+
+    def test_healthy_vnc_still_requires_cdp(self):
+        self.assertEqual(self.probe(), 0)
+        self.cdp = b"[]"
+        self.assertEqual(self.probe(), 1)
+
+    def test_successful_probe_closes_websocket_normally(self):
+        self.close_frame = SimpleQueue()
+        self.assertEqual(self.probe(), 0)
+        frame = self.close_frame.get(timeout=2)
+        self.assertEqual(frame[:2], b"\x88\x82")
+        code = int.from_bytes(frame[6:], "big") ^ int.from_bytes(frame[2:4], "big")
+        self.assertEqual(code, 1000)
 
 
 class DesktopIngressTests(unittest.TestCase):

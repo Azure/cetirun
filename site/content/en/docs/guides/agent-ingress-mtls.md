@@ -86,9 +86,12 @@ loopback port 9120, and the terminal stays on loopback port 7681. The managed
 desktop uses loopback port 6080 for noVNC, 5900 for VNC, and 18800 for Chrome
 CDP. Only noVNC gets an external TLS route.
 
-The local readiness probe of the desktop examines the HTTP assets, the RFB
-listener, and CDP without the client credentials of the ingress gateway. A custom terminal port
-or an unexpected Service port is refused.
+The desktop readiness probe checks Chrome CDP and the noVNC page on loopback.
+It then opens a WebSocket at `/desktop/websockify` and waits for the VNC server's
+protocol version. If a check fails, the Pod's readiness event names the failed
+step. The probe uses no gateway credentials and does not test the external TLS route.
+
+A custom terminal port or an unexpected Service port is refused.
 
 The optional `desktop` registration field is empty or false for earlier
 approvals. It never grants desktop ingress implicitly. Before you add it,
