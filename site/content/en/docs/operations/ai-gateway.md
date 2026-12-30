@@ -625,6 +625,27 @@ new model list. A client outside the Agent that still requests
 For availability during rollouts and database outages, refer to the chart
 README's [Availability](/app/cetirun-ai-gateway/chart/README.md#availability).
 
+## Temporary AI Gateway outages
+
+The AI Gateway can return HTTP 503 when the operator reads the model catalog,
+pricing policy or virtual key. During a temporary outage, the operator can
+leave a deployed Sandbox Agent running, including a Pod that is still
+starting. Model requests can fail even if the Agent stays `Ready`.
+
+This applies to Agents that use shared models with
+[common Sandbox reconciliation](/app/cetirun-operator/README.md#common-sandbox-reconciliation-explicit-opt-in).
+The operator must have verified the key and recorded the matching workload
+and settings. It checks that the Team, Agent Policy, Agent and Sandbox still
+match that record. It cannot use the record to issue a key or start a workload.
+
+During the wait, `AIGatewayReady` is `Unknown` with the reason
+`VerificationUnavailable`. The operator retries every 15 seconds for up to
+10 minutes from the first failure. The wait also ends 20 minutes after the
+last recorded key verification. Restarting the operator does not reset the
+wait. If the wait expires, the operator stops the workload and tries to block
+its key. A policy denial, a removed model or a blocked key still takes effect
+as soon as the operator observes it.
+
 ## Troubleshoot model requests
 
 Start with the AI Gateway status of the Agent:

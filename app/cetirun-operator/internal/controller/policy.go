@@ -178,12 +178,20 @@ func (r *AgentReconciler) reconcilePolicy(ctx context.Context, agent *api.Agent)
 	}
 	resolution, err := r.resolvePolicy(ctx, agent)
 	if err != nil {
+		var waitErr error
+		if read := r.gatewayReadOutage(agent, err); read != nil {
+			var delay time.Duration
+			delay, waitErr = r.retryGatewayOutage(ctx, agent, read)
+			if delay > 0 {
+				return policyReconcileResult{gatewayRetryAfter: delay}, nil
+			}
+		}
 		result := policyReconcileResult{
 			dependencyUnavailable: isPolicyDependencyError(err),
 			ingressMTLSPending:    errors.Is(err, ingressmtls.ErrApprovalPending),
 			identityPending:       errors.Is(err, errSandboxIdentityPending),
 		}
-		return result, r.recordPolicy(ctx, agent, nil, err)
+		return result, errors.Join(waitErr, r.recordPolicy(ctx, agent, nil, err))
 	}
 	if err := r.reconcileCredentialPolicy(ctx, agent, resolution); err != nil {
 		return policyReconcileResult{authorized: true, dependencyUnavailable: true},
@@ -241,6 +249,7 @@ type policyReconcileResult struct {
 	projectionsVerified   bool
 	reprojectionHold      bool
 	dependencyUnavailable bool
+	gatewayRetryAfter     time.Duration
 	ingressMTLSPending    bool
 	identityPending       bool
 }

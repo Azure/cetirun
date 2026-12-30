@@ -89,6 +89,10 @@ Agent Pods on that node start again on another node. The template configures
 no maintenance window. To control the time of these upgrades, configure a
 maintenance window for the cluster.
 
+If the drain moves PostgreSQL, AI Gateway requests can fail until the database
+is ready. A Sandbox Agent on another node can keep running while the operator
+[retries verification of its existing AI Gateway key](ai-gateway.md#temporary-ai-gateway-outages).
+
 The cluster template defaults to Kubernetes 1.37, the minimum for Sandbox and
 CetiAdmin admission. The cluster helper checks the effective `kubernetesVersion`
 before any Azure writes, including overrides in Bicep or JSON parameter files.
