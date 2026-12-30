@@ -125,8 +125,11 @@ operator.
    [The platform registration](../operations/policy-teams.md#the-platform-registration)
    shows.
 
-   > **Warning:** Each change of the ConfigMap restarts all Sandbox Agents, also
-   > the Agents without ingress mTLS. Steps 1 and 7 each change it.
+   > **Warning:** In steps 1 and 7, the common executor restarts all running
+   > Agents that use the same named pool or default registration. This includes
+   > Agents without ingress mTLS. Each change also stops Agents with a
+   > [single-start lifetime](../concepts/glossary.md#single-start-lifetime)
+   > in any pool. Plan for these interruptions even if you change only one binding.
 2. Select an Agent Policy for the mTLS Agents, and set `requireMTLS` on it:
 
    ```bash
@@ -322,8 +325,8 @@ kubectl create secret generic agent-ingress-tls -n cetirun-example \
 
 Registrations that already have a `resourceVersion` keep the strict behavior.
 To change to the UID-only form, remove the `resourceVersion` fields and make
-the Secrets immutable. This changes the execution revision, so the Agent
-restarts one time.
+the Secrets immutable. The common executor restarts all running Agents that
+use the same named pool or default registration.
 
 If an approval is stale and the Agent is not suspended, it stays `Pending`.
 Its `Ready` and `SandboxReady` conditions have the reason `IngressMTLSApprovalStale`. The

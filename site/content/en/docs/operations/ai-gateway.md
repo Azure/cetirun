@@ -640,6 +640,19 @@ The operator must have verified the key and recorded the matching workload
 and settings. It checks that the Team, Agent Policy, Agent and Sandbox still
 match that record. It cannot use the record to issue a key or start a workload.
 
+The operator records a digest of the [platform ConfigMap](policy-teams.md#the-platform-registration)
+contents for each Agent. This digest covers all of `platform.json`.
+For example, changing only the topology of pool B leaves the Pod template of
+an Agent in pool A unchanged. The next successful reconciliation of that
+Agent records the new digest.
+
+- If the model catalog returns HTTP 503 on the first reconciliation after
+  the edit, the recorded digest still refers to the previous ConfigMap.
+  The operator sets the Agent to `Pending`, scales its StatefulSet to zero
+  replicas, and tries to block its key.
+- If the operator records the new digest first, the same HTTP 503 can leave
+  the Agent `Ready` with one replica while the operator retries.
+
 During the wait, `AIGatewayReady` is `Unknown` with the reason
 `VerificationUnavailable`. The operator retries every 15 seconds for up to
 10 minutes from the first failure. The wait also ends 20 minutes after the

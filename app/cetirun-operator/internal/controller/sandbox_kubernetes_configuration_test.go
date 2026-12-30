@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -154,6 +155,7 @@ func TestKubernetesSandboxConfigurationSourceSnapshot(t *testing.T) {
 	expectedRegistration.Capabilities.Revision = registration.Capabilities.Revision
 	expected.Registrations[api.SandboxKata] = expectedRegistration
 	expected.ObservedAt = begin
+	expected.SourceRevision = snapshot.SourceRevision
 	if !reflect.DeepEqual(expected, snapshot) {
 		t.Fatal("capture invented or changed declared support")
 	}
@@ -821,9 +823,12 @@ func TestKubernetesSandboxConfigurationSourceNoImplicitQualification(t *testing.
 }
 
 func TestKubernetesSandboxConfigurationSourceStableAndIdentityBoundRevisions(t *testing.T) {
-	for _, tc := range []struct{ name, field string }{
-		{"sandbox-platform", "UID"}, {"sandbox-platform", "resourceVersion"},
-		{"example-kata", "resourceVersion"}, {"example-home", "resourceVersion"},
+	for _, tc := range []struct {
+		name, field            string
+		wantRegistrationChange bool
+	}{
+		{"sandbox-platform", "UID", true}, {"sandbox-platform", "resourceVersion", false},
+		{"example-kata", "resourceVersion", true}, {"example-home", "resourceVersion", true},
 	} {
 		t.Run(tc.name+"/"+tc.field, func(t *testing.T) {
 			_, cm, objects := kubernetesPlatformFixture(t)
@@ -835,7 +840,8 @@ func TestKubernetesSandboxConfigurationSourceStableAndIdentityBoundRevisions(t *
 			firstRevision := first.Registrations[api.SandboxKata].Capabilities.Revision
 			source.Now = func() time.Time { return first.ObservedAt.Add(time.Second) }
 			stable, err := source.Snapshot(context.Background())
-			if err != nil || stable.ObservedAt == first.ObservedAt || stable.Registrations[api.SandboxKata].Capabilities.Revision != firstRevision {
+			if err != nil || stable.ObservedAt == first.ObservedAt || stable.SourceRevision != first.SourceRevision ||
+				stable.Registrations[api.SandboxKata].Capabilities.Revision != firstRevision {
 				t.Fatal("timestamp refresh invalidated stable snapshot revision", err)
 			}
 			reader.after = func(object client.Object, _ int) error {
@@ -849,15 +855,91 @@ func TestKubernetesSandboxConfigurationSourceStableAndIdentityBoundRevisions(t *
 				return nil
 			}
 			changed, err := source.Snapshot(context.Background())
-			if err != nil || changed.Registrations[api.SandboxKata].Capabilities.Revision == firstRevision {
-				t.Fatal("configuration/dependency identity change did not invalidate reuse", err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed.SourceRevision == first.SourceRevision {
+				t.Fatal("source change was invisible to snapshot rechecks")
+			}
+			if got := changed.Registrations[api.SandboxKata].Capabilities.Revision != firstRevision; got != tc.wantRegistrationChange {
+				t.Fatalf("registration revision changed = %t, want %t", got, tc.wantRegistrationChange)
 			}
 			repeated, err := source.Snapshot(context.Background())
-			if err != nil || repeated.Registrations[api.SandboxKata].Capabilities.Revision != changed.Registrations[api.SandboxKata].Capabilities.Revision {
+			if err != nil || repeated.SourceRevision != changed.SourceRevision ||
+				repeated.Registrations[api.SandboxKata].Capabilities.Revision != changed.Registrations[api.SandboxKata].Capabilities.Revision {
 				t.Fatal("unchanged updated inventory did not have a stable revision", err)
 			}
 		})
 	}
+}
+
+func TestKubernetesSandboxConfigurationSourceScopedRevisions(t *testing.T) {
+	document, cm, objects := kubernetesPlatformFixture(t)
+	rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "runtime-b", UID: "rc-b", ResourceVersion: "1"}, Handler: "kata"}
+	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "home-b", UID: "sc-b", ResourceVersion: "1"}, Provisioner: "csi.example.com"}
+	objects = append(objects, rc, sc)
+	document.RuntimeClasses[rc.Name] = controller.SandboxRuntimePrerequisite{UID: rc.UID, Handler: rc.Handler}
+	document.StorageClasses[sc.Name] = controller.SandboxStoragePrerequisite{UID: sc.UID, Provisioner: sc.Provisioner}
+	capture := func() map[string]string {
+		t.Helper()
+		cm.Data[controller.SandboxPlatformConfigurationKey] = kubernetesPlatformJSON(t, document)
+		source, _ := kubernetesPlatformSource(t, cm, objects)
+		snapshot, err := source.Snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		revisions := map[string]string{}
+		for _, target := range snapshot.Targets() {
+			revisions[target.Key] = target.Registration.Capabilities.Revision
+		}
+		return revisions
+	}
+	previous := capture()
+	check := func(change string, want ...string) {
+		t.Helper()
+		current := capture()
+		var changed []string
+		for key, revision := range current {
+			if revision != previous[key] {
+				changed = append(changed, key)
+			}
+		}
+		slices.Sort(changed)
+		if !slices.Equal(changed, want) {
+			t.Errorf("%s changed revisions for %v, want %v", change, changed, want)
+		}
+		previous = current
+	}
+
+	a := controller.SandboxPoolConfiguration{
+		Type: api.SandboxKata, Registration: document.Registrations[api.SandboxKata],
+		Platform: document.Platforms[api.SandboxKata], AllowedHomeStorageClasses: []string{"example-home"},
+	}
+	b := a
+	b.Registration.Capabilities.RuntimeClassName = rc.Name
+	b.AllowedHomeStorageClasses = []string{sc.Name}
+	document.Version = "v2"
+	document.Pools = map[string]controller.SandboxPoolConfiguration{"a": a, "b": b}
+	check("add named pools", "kata/a", "kata/b")
+	rc.ResourceVersion = "2"
+	check("pool B RuntimeClass", "kata/b")
+	sc.ResourceVersion = "2"
+	check("pool B StorageClass with unrestricted default", "kata", "kata/b")
+	registration := a.Registration
+	registration.AllowedHomeStorageClasses = a.AllowedHomeStorageClasses
+	document.Registrations[api.SandboxKata] = registration
+	check("restrict default HOME classes", "kata")
+	sc.ResourceVersion = "3"
+	check("pool B StorageClass with restricted default", "kata/b")
+	a.Registration.Capabilities.Revision = "next"
+	document.Pools["a"] = a
+	check("pool A registration", "kata/a")
+	document.Pools["c"] = b
+	check("add pool C", "kata/c")
+	sc.ResourceVersion = "4"
+	check("shared StorageClass", "kata/b", "kata/c")
+	cm.UID = "replaced-configuration"
+	check("replace ConfigMap", "kata", "kata/a", "kata/b", "kata/c")
 }
 
 func TestKubernetesSandboxConfigurationSourceRequiresExplicitRoleReapproval(t *testing.T) {
