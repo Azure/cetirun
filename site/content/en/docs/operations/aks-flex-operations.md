@@ -512,7 +512,8 @@ The Flex agent has no automatic rollback. If a host does not return, look at `jo
 4. Preserve `registrations`, `platforms`, `runtimeClasses` and `storageClasses` when you add `pools` to v2.
 5. Check live UIDs and update changed revisions. With configuration coordination, suspend affected Agents first.
 6. Update the [platform ConfigMap](policy-teams.md#the-platform-registration) before you use `Sandbox.spec.pool`.
-   Each change restarts all Sandbox Agents one time.
+   Adding only a pool keeps existing Agents running.
+   If you also register a StorageClass, Agents whose default registration allows all HOME StorageClasses restart.
 7. Check existing Agents and [test the new Team](aks-flex.md#8-check-the-first-agent).
 
 For an older v2 file, check Team bindings before you remove `allowedTeams`.

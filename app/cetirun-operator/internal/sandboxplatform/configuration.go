@@ -42,8 +42,11 @@ type PoolConfiguration struct {
 // Snapshot is trusted platform support inventory, not CR status. Empty or stale
 // snapshots never imply readiness. It provides neither writer fencing,
 // enforcement evidence nor start authorization.
+// SourceRevision covers the entire inventory for admission and write rechecks.
+// Workloads use the selected registration's Capabilities.Revision.
 type Snapshot struct {
 	ObservedAt     time.Time
+	SourceRevision string
 	Registrations  map[api.SandboxType]sandbox.Registration
 	Platforms      map[api.SandboxType]sandboxpolicy.Platform
 	Pools          map[string]PoolConfiguration

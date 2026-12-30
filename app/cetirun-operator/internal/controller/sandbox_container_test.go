@@ -601,6 +601,32 @@ func TestFlexMultiPoolContainerReconciliationAndIsolation(t *testing.T) {
 	}
 }
 
+func TestFlexPoolPlatformChangeOnlyRollsSelectedWorkloads(t *testing.T) {
+	f := newSandboxRuntimeFixtureForAgent(t, true, nil, true, "openclaw", true, false,
+		withFlexMultiPoolRuntime(t, "flex-site-a"), withReconciledCoordination(t))
+	updatePool := func(name string) *appsv1.StatefulSet {
+		t.Helper()
+		updateContainerPlatformForTest(t, f.r, f.kube, func(document *SandboxPlatformConfiguration) {
+			pool := document.Pools[name]
+			pool.Platform.Topology.Revision += "-updated"
+			document.Pools[name] = pool
+		})
+		f.reconcileOK(t)
+		return f.workload(t)
+	}
+	before := f.workload(t)
+	unrelated := updatePool("flex-site-b")
+	if unrelated.UID != before.UID || ptr.Deref(unrelated.Spec.Replicas, 0) != 1 ||
+		!equality.Semantic.DeepEqual(unrelated.Spec.Template, before.Spec.Template) {
+		t.Errorf("pool B update affected pool A workload, Pod revision %q -> %q",
+			before.Spec.Template.Annotations[w.RevisionAnnotation], unrelated.Spec.Template.Annotations[w.RevisionAnnotation])
+	}
+	selected := updatePool("flex-site-a")
+	if selected.Spec.Template.Annotations[w.RevisionAnnotation] == unrelated.Spec.Template.Annotations[w.RevisionAnnotation] {
+		t.Error("changing pool A did not update its own Pod revision")
+	}
+}
+
 func TestEmptyOnlyPoolRejectsRetainedSkillsPublicationWithoutDiscarding(t *testing.T) {
 	ctx := context.Background()
 	// Add a skills-capable pool sharing the same HOME StorageClass, configure a skills catalog,

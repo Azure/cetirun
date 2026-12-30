@@ -140,28 +140,68 @@ func (s *KubernetesSource) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return empty, err
 	}
-	encoded, err := json.Marshal(struct {
+	sourceRevision, err := platformDigest(struct {
 		Version       string
 		Configuration Configuration
 		Sources       []sandboxworkload.SourceReference
 	}{"sandbox-platform-snapshot-v1", document, references})
 	if err != nil {
-		return empty, fmt.Errorf("encode Sandbox platform snapshot revision: %w", err)
+		return empty, err
 	}
-	digest := sha256.Sum256(encoded)
-	revision := hex.EncodeToString(digest[:])
+	registry := document.Registry()
 	for kind, registration := range document.Registrations {
-		registration.Capabilities.Revision = revision
+		target := registry.Lookup(kind, "")
+		registration.Capabilities.Revision, err = targetRevision(cm.UID, kind, target, document.Platforms[kind], references)
+		if err != nil {
+			return empty, err
+		}
 		document.Registrations[kind] = registration
 	}
 	for name, pool := range document.Pools {
-		pool.Registration.Capabilities.Revision = revision
+		target := registry.Lookup(pool.Type, name)
+		pool.Registration.Capabilities.Revision, err = targetRevision(cm.UID, pool.Type, target, pool.Platform, references)
+		if err != nil {
+			return empty, err
+		}
 		document.Pools[name] = pool
 	}
 	return Snapshot{
-		ObservedAt: observedAt, Registrations: document.Registrations, Platforms: document.Platforms,
-		Pools: document.Pools, RuntimeClasses: document.RuntimeClasses, StorageClasses: document.StorageClasses,
+		ObservedAt: observedAt, SourceRevision: sourceRevision,
+		Registrations: document.Registrations, Platforms: document.Platforms, Pools: document.Pools,
+		RuntimeClasses: document.RuntimeClasses, StorageClasses: document.StorageClasses,
 	}, nil
+}
+
+func targetRevision(configUID types.UID, kind api.SandboxType, target sandbox.LookupResult,
+	platform sandboxpolicy.Platform, references []sandboxworkload.SourceReference,
+) (string, error) {
+	// Keep the verified class references in their stable order. Recreating the
+	// ConfigMap changes its UID, while edits to other entries only change its resourceVersion.
+	var classes []sandboxworkload.SourceReference
+	for _, ref := range references {
+		if (ref.Kind == "RuntimeClass" && ref.Name == target.Registration.Capabilities.RuntimeClassName) ||
+			(ref.Kind == "StorageClass" && target.AllowsHomeStorageClass(ref.Name)) {
+			classes = append(classes, ref)
+		}
+	}
+	return platformDigest(struct {
+		Version      string
+		ConfigMapUID types.UID
+		Type         api.SandboxType
+		Pool         string
+		Registration sandbox.Registration
+		Platform     sandboxpolicy.Platform
+		Classes      []sandboxworkload.SourceReference
+	}{"sandbox-platform-target-v1", configUID, kind, target.Pool, target.Registration, platform, classes})
+}
+
+func platformDigest(value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode Sandbox platform revision: %w", err)
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
 }
 
 func (s *KubernetesSource) readValidatedConfiguration(ctx context.Context) (time.Time, *corev1.ConfigMap, Configuration, map[string]sandboxworkload.SourceReference, error) {

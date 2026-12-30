@@ -383,14 +383,30 @@ write it decides what Agents can reach.
 kubectl create configmap sandbox-platform -n cetirun-system --from-file=platform.json
 ```
 
-To change the registration later, replace the ConfigMap. Change the
-`revision` fields that describe the change. Each change of the ConfigMap
-restarts all Sandbox Agents one time, also the Agents in pools that did not
-change. The same occurs when you change a registered RuntimeClass or
-StorageClass, for example its labels. The operator restarts each Agent at its
-next check, which can take about 15 minutes. If the operator cannot use the new
-registration, it stops the Sandbox Agents. If configuration coordination
-is enabled, suspend these Agents before the change. Refer to the operator
+To update `platform.json`, change the `revision` fields of the entries that you
+edit. Update the existing ConfigMap to keep its UID. The operator restarts each
+affected Agent at its next check, which can take about 15 minutes.
+
+| Change | Running Sandbox Agents that restart |
+| --- | --- |
+| Add a named pool without changing existing entries or classes | None |
+| Change only the labels or annotations of the ConfigMap | None |
+| Edit a named pool in `pools` | All Agents in that pool |
+| Edit a default entry in `registrations` or `platforms` | Agents that use the default registration for that type |
+| Change a RuntimeClass, including its labels | Agents whose pool or default registration selects that RuntimeClass |
+| Change a StorageClass, including its labels | Agents whose pool or default registration allows that class for HOME, even if their HOME uses a different class |
+| Delete and recreate the ConfigMap | All Sandbox Agents, because the ConfigMap gets a new UID |
+
+A default registration without `allowedHomeStorageClasses` allows every
+registered StorageClass. Adding a StorageClass for a new pool also restarts
+Agents that use this default registration.
+
+When you upgrade from an operator that used one revision for the entire
+ConfigMap, each running Sandbox Agent restarts once.
+
+The operator validates the entire registration. If it cannot use the new
+configuration, it stops all Sandbox Agents. If configuration coordination is
+enabled, suspend the affected Agents before the change. Refer to the operator
 README's
 [coordinated configuration updates](/app/cetirun-operator/README.md#coordinated-configuration-updates).
 
