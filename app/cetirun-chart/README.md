@@ -61,7 +61,7 @@ This adds file metadata reads so remote storage updates reach native discovery
 even when the filesystem does not deliver change events.
 
 The Agents of a Skill Marketplace Team read a copy of the Team's release at
-`skills.mountPath` instead, and Custom Agents in `$HOME/.agents/skills`. Refer
+`skills.mountPath` instead, and Custom Agents in the `skills` directory of their managed context. Refer
 to [Protected Sandbox rendering](#protected-sandbox-rendering).
 
 Memory does not mount a read-only directory over the whole `$HOME/.agents`.
@@ -105,8 +105,12 @@ not authorize execution. Custom must use the common executor. It never uses an
 ungoverned runtime as a fallback.
 
 Custom keeps its approved image entrypoint and its inherited numeric non-root
-identity. It reuses the HOME claim that already exists and projects immutable
-canonical context at its actual HOME. HTTP modes use the static probe that is
+identity. It reuses the HOME claim and mounts its managed context read-only
+at `$HOME/.agents` by default. A compatible image can use
+[`spec.agent.contextMountPath`](../../site/content/en/docs/reference/agent-harness.md#custom-context-directory)
+to keep `$HOME/.agents` writable. The chart declares this capability with
+`cetirun.microsoft.com/custom-context-mount-path: v1`.
+HTTP modes use the static probe that is
 packaged in the approved terminal image. Headless mode has no probes. The
 optional isolated terminal is rendered separately, is resource-bounded, and is
 policy-controlled.
@@ -170,7 +174,7 @@ The initializer receives the digest as `CETIRUN_SKILLS_RELEASE_SELECTION`,
 waits for the matching Team release, and copies it into the context view. The
 Agent container mounts this copy read-only at `skills.mountPath` instead of
 the claim, so a repository change reaches the Agent at its next start. A
-Custom Agent reads the copy in `$HOME/.agents/skills`, with the other skills
+Custom Agent reads the copy in the `skills` directory, with the other skills
 of its context view. No other container mounts the claim.
 
 The render fails unless both values are set, `skills.shared` is true, the

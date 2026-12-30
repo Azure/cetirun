@@ -675,7 +675,7 @@ skills:
   # -- Team subtree of the shared skills claim, set by the operator for a
   # Skill Marketplace Team: "teams/<team-uid>". Only the HOME initializer
   # mounts it, read-only, and copies the Team's release, which the Agent then
-  # reads at skills.mountPath, or a Custom Agent in $HOME/.agents/skills.
+  # reads at skills.mountPath, or a Custom Agent under its context root.
   # Requires skills.shared, the composed Agent context, and a reconciled
   # Sandbox workload.
   # subPath: ""
@@ -698,8 +698,8 @@ skills:
   storageAccount: ""
   # -- Blob container name
   containerName: aks-skills
-  # -- Shared skills are included in $HOME/.agents/skills. A different path
-  # adds a read-only alias to the same composed view for native Agents.
+  # -- Read-only shared skills directory for OpenClaw and Hermes. Custom
+  # Agents read the skills directory under their managed context root.
   mountPath: /home/vibe/.aks/skills
   # -- ClawHub skill package names (reserved for future init-skills implementation).
   clawHub: []

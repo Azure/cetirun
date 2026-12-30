@@ -100,7 +100,8 @@ For a Sandbox Agent with a Team and a Sandbox, see
 | Field | Type | Default | Validation | Description |
 | --- | --- | --- | --- | --- |
 | `spec` | object |  | Rule: gatewayTokenSecretRef is required for built-in agents and forbidden for custom agents. Rule: restartRequestID cannot be removed once set. Rule: a suspended Agent cannot request a new restart. Rule: a migration request ID cannot select a different destination. Rule: a Helm maintenance request requires suspension. Rule: clearing Helm maintenance must retain suspension; resume is a separate update. | Rules that apply to the whole spec. The API server checks them on each create and update. |
-| `agent` | object |  | Required. Rule: custom agents require image. Rule: agent type is immutable. Rule: agent username is immutable. Rule: a pinned image cannot be removed. Rule: webUI is supported only for custom agents. Rule: webUI requires port. | Necessary Harness configuration. See [Agent Harness](agent-harness.md#configuration). |
+| `agent` | object |  | Required. Rule: custom agents require image. Rule: agent type is immutable. Rule: agent username is immutable. Rule: a pinned image cannot be removed. Rule: webUI is supported only for custom agents. Rule: webUI requires port. Rule: contextMountPath is supported only for custom agents. | Necessary Harness configuration. See [Agent Harness](agent-harness.md#configuration). |
+| `agent.contextMountPath` | string |  | Pattern `^/opt/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$`. At most 256 characters. Rule: contextMountPath must be outside /opt/cetirun-memory. | Optional for Custom only. Selects the [read-only directory](agent-harness.md#custom-context-directory) for `AGENTS.md` and `skills/`. The default is `$HOME/.agents`. |
 | `agent.image` | string |  | 1 to 2048 characters. | Necessary for Custom. Use the exact `<repository>@sha256:<digest>` reference from the Operator's `customRuntime.approvedImages`; a tag reference is never approved. After it is set, it cannot be cleared. Built-in defaults are pinned from the selected chart |
 | `agent.port` | integer |  | Range 1 to 65535. | HTTP port. Necessary for a Custom Web UI, and optional in other cases. For Custom, an omitted port means that the Agent is headless. |
 | `agent.registrySecretRef` | reference (name) |  | `name`: Required. Pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. 1 to 253 characters. | Optional reference to a Portal-managed source Secret. The reference has no namespace, key, or inline credentials. |
@@ -421,7 +422,7 @@ spec:
 | `sandboxRefs` | []string |  | At least 1 item. Unique items. Each item: Pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. 1 to 253 characters. | Set of allowed Sandboxes. Necessary for a policy-bound Team. |
 | `skillStorage` | object |  |  | Shared Azure Blob NFS container of the Team skills. The operator mounts it read-only into each Agent. |
 | `skillStorage.containerName` | string |  | Required. | A skills container that exists. |
-| `skillStorage.mountPath` | string |  |  | Optional. For OpenClaw and Hermes, the path where the shared skills volume is mounted read-only. The chart default is `/home/vibe/.aks/skills`. Custom Agents read shared skills in `$HOME/.agents/skills`. A different path adds a read-only alias of that view. Sandbox Agents do not mount the container that `skillStorage` names. Their Team skills come from the Skill Marketplace or a published skills catalog. |
+| `skillStorage.mountPath` | string |  |  | Optional. For OpenClaw and Hermes, the path where the shared skills volume is mounted read-only. The chart default is `/home/vibe/.aks/skills`. Custom Agents use the `skills` directory of their managed context. Sandbox Agents do not mount the container that `skillStorage` names. Their Team skills come from the Skill Marketplace or a published skills catalog. |
 | `skillStorage.resourceGroup` | string |  | Required. | A storage resource group that exists. |
 | `skillStorage.storageAccount` | string |  | Required. | A Blob account that exists. |
 | `skillStorage.storageClassName` | string |  |  | Optional override. The chart default is `azureblob-nfs-premium`. |
@@ -475,7 +476,7 @@ characters. These rules apply:
 - For a Team with an Agent Policy, the Skill Marketplace publishes the selected
   skills. Its Sandbox Agents copy them when they start.
   OpenClaw and Hermes read them in `$HOME/.aks/skills`, and Custom reads them
-  in `$HOME/.agents/skills`.
+  in the `skills` directory of its [managed context](agent-harness.md#custom-context-directory).
 - An Agent cannot add or remove such a name in `skillOverrides`. The operator
   sets the Agent to `Failed`, with `AgentConfigInvalid` and this message:
   `skillOverrides cannot add or remove Skill Marketplace skills; select them on the Team`.

@@ -225,7 +225,8 @@ sandboxAdmission:
   # tls.key. The certificate must cover cetirun-sandbox-admission.<namespace>.svc.
   # This chart does not issue certificates or install cert-manager.
   tlsSecretName: ""
-  # -- Optional chart-read-only dockerconfigjson Secret for native built-in image updates.
+  # -- Optional chart-read-only dockerconfigjson Secret for Sandbox admission
+  # checks of built-in image updates and Custom context mounts.
   # Admission does not inherit the Operator's acrDockerSecret or Agent pull credentials.
   chartPullSecretName: ""
   # -- Base64-encoded PEM CA bundle supplied by the platform issuer. Required
@@ -516,7 +517,7 @@ customRuntime:
     AGENTS.md: |
       # CetiRun agent context
       Work within the owner's requested scope. Approved skills are available
-      under $HOME/.agents/skills. Read a relevant SKILL.md before using it.
+      under $CETIRUN_CONTEXT_ROOT/skills. Read a relevant SKILL.md before using it.
       This context and the skills view are read-only. Preserve user files.
       Use cetirun-memory for durable notes in private HOME. Do not put credentials
       or private session content into shared skills.

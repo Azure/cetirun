@@ -114,6 +114,22 @@ func create(t *testing.T, obj *unstructured.Unstructured) *unstructured.Unstruct
 }
 
 func TestAgentDefaults(t *testing.T) {
+	t.Run("Custom context path can be selected and cleared", func(t *testing.T) {
+		obj := instance("custom")
+		agent(obj)["contextMountPath"] = "/opt/example/context"
+		got := create(t, obj)
+		if agent(got)["contextMountPath"] != "/opt/example/context" {
+			t.Fatal("Custom context mount path did not persist")
+		}
+		delete(agent(got), "contextMountPath")
+		updated, err := instances.Update(t.Context(), got, metav1.UpdateOptions{FieldValidation: "Strict"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, set := agent(updated)["contextMountPath"]; set {
+			t.Fatal("clearing the path did not restore the default layout")
+		}
+	})
 	t.Run("Custom Web UI uses the declared port", func(t *testing.T) {
 		obj := instance("custom")
 		agent(obj)["webUI"] = true
@@ -246,6 +262,14 @@ func TestAgentCreateValidation(t *testing.T) {
 			agent(o)["port"] = int64(0)
 		}, "port"},
 		{"web UI string", func(o *unstructured.Unstructured) { agent(o)["webUI"] = "true" }, "webUI"},
+		{"context on built-in", func(o *unstructured.Unstructured) {
+			agent(o)["type"] = "hermes"
+			agent(o)["contextMountPath"] = "/opt/context"
+			o.Object["spec"].(map[string]any)["gatewayTokenSecretRef"] = "gateway-token"
+		}, "contextMountPath"},
+		{"context over HOME", func(o *unstructured.Unstructured) { agent(o)["contextMountPath"] = "/home/vibe" }, "contextMountPath"},
+		{"context traversal", func(o *unstructured.Unstructured) { agent(o)["contextMountPath"] = "/opt/app/../context" }, "contextMountPath"},
+		{"context over Memory", func(o *unstructured.Unstructured) { agent(o)["contextMountPath"] = "/opt/cetirun-memory/skills" }, "contextMountPath"},
 		{"web UI on built-in", func(o *unstructured.Unstructured) {
 			agent(o)["type"] = "hermes"
 			agent(o)["webUI"] = true

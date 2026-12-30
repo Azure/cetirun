@@ -23,6 +23,7 @@ var webBasePathPattern = regexp.MustCompile(`^/ui/[a-z0-9][a-z0-9-]*/$`)
 const (
 	// GatewayModelLimitsEnvironment carries only platform-projected limits.
 	GatewayModelLimitsEnvironment = "CETIRUN_GATEWAY_MODEL_LIMITS"
+	ContextRootEnvironment        = "CETIRUN_CONTEXT_ROOT"
 	gatewayModelLimitsMaxModels   = 256
 	gatewayModelLimitsMaxBytes    = 64 * 1024
 	gatewayModelLimitsMaxInteger  = int64(1<<53) - 1
@@ -106,6 +107,7 @@ func (Harness) Describe() agents.Descriptor {
 func (Harness) Validate(agent agents.ResolvedAgent, bindings agents.Bindings) error {
 	resolved, err := agents.ResolveCustom(agents.Request{
 		Type: agent.Type, Image: agent.Image, Username: agent.Username, Port: agent.Port, WebUI: agent.WebUI,
+		ContextMountPath: agent.ContextMountPath,
 	})
 	if err != nil || resolved.HomeDir != agent.HomeDir {
 		return fmt.Errorf("invalid resolved custom Agent")
@@ -143,6 +145,9 @@ func (h Harness) Build(agent agents.ResolvedAgent, bindings agents.Bindings) (ag
 		c.Environment = append(c.Environment,
 			agents.EnvironmentValue{Name: "CETIRUN_WEB_BASE_PATH", Value: bindings.WebBasePath},
 			agents.EnvironmentValue{Name: "CETIRUN_WEB_INSTANCE", Value: bindings.WebInstance})
+	}
+	if agent.ContextMountPath != "" {
+		c.Environment = append(c.Environment, agents.EnvironmentValue{Name: ContextRootEnvironment, Value: agent.ContextMountPath})
 	}
 	return c, nil
 }

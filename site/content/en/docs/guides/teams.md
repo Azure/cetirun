@@ -154,8 +154,9 @@ Policy**.
 
 Saving changes to Team skills restarts the Team's running Sandbox Agents one
 time. Their new Pods copy the Team's published skills. OpenClaw and Hermes
-Agents read this copy read-only at `$HOME/.aks/skills`, and Custom Agents in
-`$HOME/.agents/skills`. Changes in the skills repository reach an Agent at
+read this copy at `$HOME/.aks/skills`. Custom Agents read it in the `skills`
+directory of the [read-only context](../reference/agent-harness.md#custom-context-directory).
+Changes in the skills repository reach an Agent at
 its next start.
 
 In `spec.skills`, each entry without the `npm:` prefix is then the name of a

@@ -40,7 +40,7 @@ const (
 type Handler struct {
 	reader            client.Reader
 	imageProfile      func(context.Context, string, string) (agents.Profile, error)
-	profileReads      chan struct{}
+	chartReads        chan struct{}
 	config            Config
 	registrations     map[api.SandboxType]sandbox.Registration
 	pools             map[string]sandbox.PoolRegistration
@@ -51,6 +51,9 @@ type Handler struct {
 	nativeGrantChecks []nativePolicyGrantCheck
 	coordination      *sandboxcoordination.Store
 	requestTimeout    time.Duration
+
+	// ContextMountSupport checks the selected Agent chart before a Custom update.
+	ContextMountSupport func(context.Context, string) (bool, error)
 }
 
 func NewHandler(reader client.Reader, config Config) (*Handler, error) {
@@ -67,7 +70,7 @@ func NewHandler(reader client.Reader, config Config) (*Handler, error) {
 		config.TeamAssignments[i].Users = slices.Clone(config.TeamAssignments[i].Users)
 		config.TeamAssignments[i].Groups = slices.Clone(config.TeamAssignments[i].Groups)
 	}
-	handler := &Handler{reader: reader, config: config, requestTimeout: DefaultPodRequestTimeout, profileReads: make(chan struct{}, 4)}
+	handler := &Handler{reader: reader, config: config, requestTimeout: DefaultPodRequestTimeout, chartReads: make(chan struct{}, 4)}
 	if config.PlatformConfigMapName != "" {
 		handler.platformSource = &sandboxplatform.KubernetesSource{
 			APIReader: reader, Namespace: config.PlatformNamespace, Name: config.PlatformConfigMapName,
@@ -323,30 +326,52 @@ func (h *Handler) validateAgent(ctx context.Context, request admission.Request, 
 		return response
 	}
 	response = h.validateAgentAuthorization(request, agent, old, team, resources)
-	if !response.Allowed || !h.config.NativeExecution || controllerRuntimeUpdate || old == nil ||
-		(agent.Spec.Agent.Type != api.AgentTypeHermes && agent.Spec.Agent.Type != api.AgentTypeOpenClaw) ||
-		agent.Spec.Agent.Image == nil || (old.Spec.Agent.Image != nil && *agent.Spec.Agent.Image == *old.Spec.Agent.Image) {
+	if !response.Allowed || !h.config.NativeExecution || controllerRuntimeUpdate || old == nil {
 		return response
 	}
-	// A rejected write leaves the old generation and its authorization intact.
-	// Policy changes, shutdown and unrelated updates never wait for a registry.
+	// A new generation can stop the running Sandbox before the controller renders
+	// the chart. Check the requested chart here, only for edits that depend on it.
+	next, previous := agent.Spec.Agent, old.Spec.Agent
+	checkMount := next.Type == api.AgentTypeCustom && next.ContextMountPath != "" &&
+		(next.ContextMountPath != previous.ContextMountPath || agent.Spec.Helm.Version != old.Spec.Helm.Version)
+	checkImage := (next.Type == api.AgentTypeHermes || next.Type == api.AgentTypeOpenClaw) &&
+		next.Image != nil && (previous.Image == nil || *next.Image != *previous.Image)
+	if !checkMount && !checkImage {
+		return response
+	}
+	select {
+	case h.chartReads <- struct{}{}:
+		defer func() { <-h.chartReads }()
+	default:
+		return dependencyError(ctx, fmt.Errorf("runtime chart reader is busy"))
+	}
+	if checkMount {
+		if h.ContextMountSupport == nil {
+			return dependencyError(ctx, fmt.Errorf("Custom context mount reader is not configured"))
+		}
+		supported, err := h.ContextMountSupport(ctx, agent.Spec.Helm.Version)
+		if errors.Is(err, agents.ErrImageProfileVersion) {
+			return admission.Denied("spec.agent.contextMountPath requires an exact semantic chart version")
+		}
+		if err != nil {
+			return dependencyError(ctx, err)
+		}
+		if !supported {
+			return admission.Denied("the selected Agent chart does not support spec.agent.contextMountPath. Please upgrade the pinned chart first.")
+		}
+		return response
+	}
 	if h.imageProfile == nil {
 		return dependencyError(ctx, fmt.Errorf("native image profile reader is not configured"))
 	}
-	select {
-	case h.profileReads <- struct{}{}:
-		defer func() { <-h.profileReads }()
-	default:
-		return dependencyError(ctx, fmt.Errorf("native image profile reader is busy"))
-	}
-	profile, err := h.imageProfile(ctx, agent.Spec.Helm.Version, string(agent.Spec.Agent.Type))
+	profile, err := h.imageProfile(ctx, agent.Spec.Helm.Version, string(next.Type))
 	if errors.Is(err, agents.ErrImageProfileVersion) {
 		return admission.Denied(agents.ErrImageProfileVersion.Error())
 	}
 	if err != nil {
 		return dependencyError(ctx, err)
 	}
-	if !profile.AllowsImage(*agent.Spec.Agent.Image) {
+	if !profile.AllowsImage(*next.Image) {
 		return admission.Denied(fmt.Sprintf("spec.agent.image is not qualified for the selected harness profile; the chart default is %q", profile.Image))
 	}
 	return response

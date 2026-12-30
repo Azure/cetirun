@@ -217,7 +217,7 @@ spec:
                   mountPath:
                     description: |-
                       MountPath selects the read-only shared Skills mount for native Agents.
-                      Custom Agents compose shared Skills into "$HOME/.agents/skills".
+                      Custom Agents use the skills directory of their managed context.
                     type: string
                   resourceGroup:
                     description: ResourceGroup of the Azure storage account.

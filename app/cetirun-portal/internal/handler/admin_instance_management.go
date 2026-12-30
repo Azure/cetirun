@@ -37,9 +37,10 @@ type AdminInstanceDetail struct {
 }
 
 type AdminAgentUpdate struct {
-	Image agentconfig.Field[string] `json:"image,omitzero"`
-	Port  agentconfig.Field[int32]  `json:"port,omitzero"`
-	WebUI agentconfig.Field[bool]   `json:"webUI,omitzero"`
+	Image            agentconfig.Field[string] `json:"image,omitzero"`
+	Port             agentconfig.Field[int32]  `json:"port,omitzero"`
+	WebUI            agentconfig.Field[bool]   `json:"webUI,omitzero"`
+	ContextMountPath agentconfig.Field[string] `json:"contextMountPath,omitzero"`
 }
 
 // AdminUpdateInstanceRequest excludes ownership, credentials and lifecycle
@@ -230,6 +231,7 @@ func (h *AdminInstanceHandler) UpdateInstance(w http.ResponseWriter, r *http.Req
 	input := agentconfig.Input{}
 	if req.Agent != nil {
 		input.Image, input.Port, input.WebUI = req.Agent.Image, req.Agent.Port, req.Agent.WebUI
+		input.ContextMountPath = req.Agent.ContextMountPath
 	}
 	if input.Empty() && req.DisplayName == nil && req.Model == nil {
 		writeError(w, http.StatusBadRequest, "no_fields", "At least one field must be provided for update")
@@ -336,6 +338,9 @@ func adminAgentUpdateFields(fields map[string]json.RawMessage, agent *AdminAgent
 		}
 		if agent.WebUI.Set {
 			changed = append(changed, "agent.webUI")
+		}
+		if agent.ContextMountPath.Set {
+			changed = append(changed, "agent.contextMountPath")
 		}
 	}
 	return changed

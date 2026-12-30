@@ -456,6 +456,43 @@ class CustomInitializationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.team), sources)
         self.assertFalse((self.target / ".agents/skills").exists())
 
+    def test_separate_context_leaves_personal_home_to_the_installer(self):
+        view = self.prepare_release_mode()
+        self.env["CETIRUN_CONTEXT_ROOT"] = "/opt/example/context"
+        self.release()
+        self.publish()
+        result = self.run_init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        personal = self.target / ".agents"
+        self.assertFalse(personal.exists())
+        skill = personal / "skills/team-skill"
+        skill.mkdir(parents=True)
+        (personal / "AGENTS.md").write_text("personal")
+        (skill / "SKILL.md").write_text("before")
+        backup = personal / ".orca-skill-backups/team-skill"
+        backup.parent.mkdir()
+        skill.rename(backup)
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("after")
+        (self.target / ".provider-state").write_text("paired")
+        before = snapshot(self.target)
+        self.release(NEXT_RELEASE, skills=("another-skill",))
+        self.publish(NEXT_RELEASE)
+        for name in ("replacement", "rollback"):
+            with self.subTest(name=name):
+                if name == "rollback":
+                    del self.env["CETIRUN_CONTEXT_ROOT"]
+                new_view = self.root / name
+                new_view.mkdir()
+                self.env["CETIRUN_CONTEXT_VIEW"] = str(new_view)
+                result = self.run_init()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(snapshot(self.target), before)
+                self.assertTrue((new_view / "current/skills/another-skill/SKILL.md").is_file())
+                self.assertFalse((new_view / "current/skills/team-skill").exists())
+                self.assertEqual((new_view / "current/AGENTS.md").read_text(), "synthetic canonical contract")
+        self.assertTrue((view / "current/skills/team-skill/SKILL.md").is_file())
+
     def test_team_release_requires_sleep(self):
         view = self.prepare_release_mode()
         self.release()

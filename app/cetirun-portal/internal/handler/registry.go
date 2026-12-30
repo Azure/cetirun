@@ -211,7 +211,7 @@ func registryCreateMatches(instance *api.Agent, req CreateInstanceRequest) bool 
 	}
 	wanted, err := req.Agent.Create()
 	current := agentconfig.Defaults(instance.Spec.Agent)
-	if err != nil || current.Type != wanted.Type || !reflect.DeepEqual(current.Image, wanted.Image) ||
+	if err != nil || current.Type != wanted.Type || current.ContextMountPath != wanted.ContextMountPath || !reflect.DeepEqual(current.Image, wanted.Image) ||
 		!reflect.DeepEqual(current.Username, wanted.Username) || instanceTeam(instance) != req.Team || instance.Spec.Model != strings.TrimSpace(req.Model) {
 		return false
 	}

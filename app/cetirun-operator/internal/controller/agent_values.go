@@ -43,6 +43,9 @@ func runtimeRequest(instance *api.Agent, registry string) map[string]any {
 	if agent.WebUI {
 		request["webUI"] = agent.WebUI
 	}
+	if agent.ContextMountPath != "" {
+		request["contextMountPath"] = agent.ContextMountPath
+	}
 	return request
 }
 
@@ -118,7 +121,8 @@ func validateRuntimeOverrides(values map[string]any, agentType string) error {
 		for _, item := range extraEnv {
 			entry, _ := item.(map[string]any)
 			name, _ := entry["name"].(string)
-			if agentType == "hermes" && hermesReservedEnvironment(name) || name == "CETIRUN_AGENT_BROKER_URL" || name == "CETIRUN_CONNECTIONS_MCP_URL" || name == "SSL_CERT_FILE" || name == "NODE_EXTRA_CA_CERTS" || strings.HasPrefix(name, "CETIRUN_MEMORY_") || strings.HasPrefix(name, "CETIADMIN_") || name == "KUBECONFIG" {
+			if agentType == "hermes" && hermesReservedEnvironment(name) || name == "CETIRUN_AGENT_BROKER_URL" || name == "CETIRUN_CONNECTIONS_MCP_URL" || name == "SSL_CERT_FILE" || name == "NODE_EXTRA_CA_CERTS" ||
+				name == "CETIRUN_CONTEXT_ROOT" || strings.HasPrefix(name, "CETIRUN_MEMORY_") || strings.HasPrefix(name, "CETIADMIN_") || name == "KUBECONFIG" {
 				return fmt.Errorf("helm.values.extraEnv contains a platform-reserved environment variable")
 			}
 		}

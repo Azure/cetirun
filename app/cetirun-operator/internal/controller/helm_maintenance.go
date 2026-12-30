@@ -19,7 +19,6 @@ import (
 	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
-	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/aigateway"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/cetiadmin"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/helm"
@@ -2304,11 +2303,7 @@ func (r *AgentReconciler) prepareCustomHelmMaintenance(ctx context.Context, agen
 		}
 		slices.Sort(bindings.Copilot.ResponsesModels)
 	}
-	request := agents.Request{Type: "custom", Image: *agent.Spec.Agent.Image, Port: agent.Spec.Agent.Port, WebUI: agent.Spec.Agent.WebUI}
-	if agent.Spec.Agent.Username != nil {
-		request.Username = *agent.Spec.Agent.Username
-	}
-	resolved, err := agents.ResolveCustom(request)
+	resolved, err := resolveCustomAgent(agent.Spec.Agent)
 	if err != nil {
 		return nil, err
 	}

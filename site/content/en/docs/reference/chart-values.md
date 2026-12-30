@@ -278,7 +278,7 @@ Source: [app/cetirun-chart/values.yaml](/app/cetirun-chart/values.yaml).
 | `skills.resourceGroup` | `""` | Azure resource group containing the storage account |
 | `skills.storageAccount` | `""` | Azure storage account name |
 | `skills.containerName` | `"aks-skills"` | Blob container name |
-| `skills.mountPath` | `"/home/vibe/.aks/skills"` | Shared skills are included in $HOME/.agents/skills. A different path adds a read-only alias to the same composed view for native Agents. |
+| `skills.mountPath` | `"/home/vibe/.aks/skills"` | Read-only shared skills directory for OpenClaw and Hermes. Custom Agents read the `skills` directory of their [managed context](agent-harness.md#custom-context-directory). |
 | `skills.clawHub` | `[]` | ClawHub skill package names (reserved for future init-skills implementation). |
 | `skills.npm` | `[]` | npm package names installed into /home/vibe/.cetirun/skills/npm/\<name> by the init-skills init container. Specs can be bare ("matrix"), scoped ("@scope/name"), or version-pinned ("name@1.2.3"). |
 | `skills.npmRegistry` | `"https://registry.npmjs.org/"` | npm registry for runtime npm skill installation. Defaults to public npm; override to use a different package mirror. |
@@ -461,7 +461,7 @@ Source: [app/cetirun-operator/chart/values.yaml](/app/cetirun-operator/chart/val
 | `sandboxAdmission.affinity` | `{}` |  |
 | `sandboxAdmission.tolerations` | `[]` |  |
 | `sandboxAdmission.tlsSecretName` | `""` | Existing platform-issued TLS Secret in namespace, containing tls.crt and tls.key. The certificate must cover cetirun-sandbox-admission.\<namespace>.svc. This chart does not issue certificates or install cert-manager. |
-| `sandboxAdmission.chartPullSecretName` | `""` | Optional chart-read-only dockerconfigjson Secret for native built-in image updates. Admission does not inherit the Operator's acrDockerSecret or Agent pull credentials. |
+| `sandboxAdmission.chartPullSecretName` | `""` | Optional chart-read-only dockerconfigjson Secret for Sandbox admission checks of built-in image updates and Custom context mounts. Admission does not inherit the Operator's acrDockerSecret or Agent pull credentials. |
 | `sandboxAdmission.caBundle` | `""` | Base64-encoded PEM CA bundle supplied by the platform issuer. Required when enforce=true or when CetiAdmin is enabled. Helm checks encoding/framing, not certificate trust, expiry, CA constraints, or the serving certificate's subject names. make deploy and the CetiAdmin check hook require basicConstraints CA:TRUE and keyUsage keyCertSign on each CA certificate in the bundle. |
 | `sandboxAdmission.adminUsers` | `[]` | Exact authenticated Kubernetes usernames/groups allowed to administer configuration. At least one nonempty list is required even before enforce. Blanket groups (system:authenticated, system:unauthenticated and the system:serviceaccounts groups) are refused; list service accounts as users. |
 | `sandboxAdmission.adminGroups` | `[]` |  |

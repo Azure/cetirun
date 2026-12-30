@@ -150,7 +150,7 @@ func TestMemoryChartDefaultsAndContext(t *testing.T) {
 					t.Fatal("Memory assets must retain their volume-local storage bound")
 				}
 				main, init := pod.Containers[0], pod.InitContainers[1]
-				expectedContext := []corev1.VolumeMount{runtimebindings.ContextMount(home)}
+				expectedContext := []corev1.VolumeMount{runtimebindings.ContextMount(home, "")}
 				if typ != "custom" {
 					expectedContext = []corev1.VolumeMount{
 						{Name: "context-view", MountPath: home + "/.agents/AGENTS.md", SubPath: "current/AGENTS.md", ReadOnly: true},
@@ -167,7 +167,7 @@ func TestMemoryChartDefaultsAndContext(t *testing.T) {
 						t.Fatal("a nested source mount can hide the composed Memory skill")
 					}
 					if mount.MountPath == home+"/.agents" {
-						if typ != "custom" || !homeMounted || found || !reflect.DeepEqual(mount, runtimebindings.ContextMount(home)) {
+						if typ != "custom" || !homeMounted || found || !reflect.DeepEqual(mount, runtimebindings.ContextMount(home, "")) {
 							t.Fatal("Agent context is not one read-only composed mount")
 						}
 						found = true
@@ -656,6 +656,7 @@ func TestNativeMemoryRenderingPreservesSharedSkills(t *testing.T) {
 func TestNativeMemoryRejectsReservedOverrides(t *testing.T) {
 	for name, override := range map[string]map[string]any{
 		"environment":           {"extraEnv": []any{map[string]any{"name": "CETIRUN_MEMORY_ROOT", "value": "/other"}}},
+		"context environment":   {"extraEnv": []any{map[string]any{"name": "CETIRUN_CONTEXT_ROOT", "value": "/other"}}},
 		"asset ancestor":        {"extraVolumeMounts": []any{map[string]any{"name": "extra", "mountPath": "/opt"}}},
 		"asset child":           {"extraVolumeMounts": []any{map[string]any{"name": "extra", "mountPath": "/opt/cetirun-memory/bin"}}},
 		"context parent":        {"extraVolumeMounts": []any{map[string]any{"name": "extra", "mountPath": "/home/vibe/.agents"}}},

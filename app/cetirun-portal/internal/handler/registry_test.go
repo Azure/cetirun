@@ -376,6 +376,21 @@ func TestCustomRegistryCreateRecoveryAndVersionedManagement(t *testing.T) {
 			}
 			version := `"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"`
 			w = httptest.NewRecorder()
+			h.UpdateInstanceByName(w, request(http.MethodPatch, `{`+version+`,"agent":{"contextMountPath":"/opt/example/context"}}`, current))
+			if w.Code != http.StatusOK {
+				t.Fatalf("Custom context edit: %d %s", w.Code, w.Body.String())
+			}
+			w = httptest.NewRecorder()
+			h.CreateInstance(w, request(http.MethodPost, body, nil))
+			if w.Code != http.StatusConflict {
+				t.Fatal("creation retry accepted a different context path")
+			}
+			current, err = h.Kube.GetInstanceByName(t.Context(), current.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			version = `"uid":"` + string(current.UID) + `","resourceVersion":"` + current.ResourceVersion + `"`
+			w = httptest.NewRecorder()
 			h.UpdateInstanceByName(w, request(http.MethodPatch, `{`+version+`,"agent":{"image":"`+replacementImage+`"}}`, current))
 			if w.Code != http.StatusOK {
 				t.Fatalf("Custom Registry image update: %d %s", w.Code, w.Body.String())

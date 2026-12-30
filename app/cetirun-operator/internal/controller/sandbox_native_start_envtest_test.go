@@ -502,6 +502,12 @@ func newNativeStartAPIHarnessWithRuntime(t *testing.T, admissionNative, coordina
 	if err != nil {
 		t.Fatal(err)
 	}
+	handler.ContextMountSupport = func(_ context.Context, version string) (bool, error) {
+		if version != h.localHelm.chart.Metadata.Version {
+			return false, fmt.Errorf("fixture has no Agent chart %q", version)
+		}
+		return helm.SupportsCustomContextMount(h.localHelm.chart), nil
+	}
 	podHandler, err := sandboxadmission.NewPodHandler(admissionClient, sandboxadmission.PodConfig{
 		StateNamespace: namespace, CoordinationConfigMapName: coordinationName, CoordinationConfigMapUID: coordinationUID,
 	})

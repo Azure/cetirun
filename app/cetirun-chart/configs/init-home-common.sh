@@ -333,13 +333,13 @@ report_skills_release() {
 
 # Compose platform context; native Agents mount only its reserved leaves:
 # AGENTS.md and, for a Skill Marketplace Team, the copied Team skills. A Custom
-# Agent mounts the whole view at .agents, so its Team skills join its skills.
+# Agent mounts the whole view, so its Team skills join its platform skills.
 # Sources and the PVC's own .agents contents are never modified.
 prepare_agent_context() (
   set -e
   [ -n "${CETIRUN_CONTEXT_VIEW:-}" ] || exit 0
-  home_ensure_dir .agents
   if [ -z "${CETIRUN_CONTEXT_DIR:-}" ]; then
+    home_ensure_dir .agents
     home_ensure_dir .agents/skills
     home_path .agents/AGENTS.md >/dev/null
   fi
@@ -375,8 +375,7 @@ prepare_agent_context() (
   if [ -n "${CETIRUN_SKILLS_RELEASE_SELECTION:-}" ]; then
     # Skill Marketplace mode: the shared directory is the Team's subtree.
     # Native Agents mount the copy at skills.mountPath, apart from the
-    # personal skills in HOME. A Custom Agent (CETIRUN_CONTEXT_DIR) finds its
-    # skills in .agents/skills, so the Team's skills go there.
+    # personal skills in HOME. Custom uses the skills directory of the view.
     [ -n "${CETIRUN_SHARED_SKILLS_DIR:-}" ] || { init_error "SharedSkillsUnavailable"; exit 1; }
     team_skills=$stage/skills
     if [ -z "${CETIRUN_CONTEXT_DIR:-}" ]; then

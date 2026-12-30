@@ -110,6 +110,10 @@ spec:
               value: /etc/cetirun/init-home-common.sh
             - name: CETIRUN_CONTEXT_DIR
               value: /etc/cetirun-context
+            {{- with $r.agent.contextMountPath }}
+            - name: CETIRUN_CONTEXT_ROOT
+              value: {{ . | quote }}
+            {{- end }}
             {{- include "cetirun.context.initEnv" . | nindent 12 }}
           volumeMounts:
             - name: data
@@ -173,7 +177,7 @@ spec:
             {{- include "cetirun.context.mount" . | nindent 12 }}
             {{- else }}
             - name: context
-              mountPath: {{ printf "%s/.agents" $r.agent.home | quote }}
+              mountPath: {{ include "cetirun.context.root" . | quote }}
               readOnly: true
             {{- end }}
             - name: tmp

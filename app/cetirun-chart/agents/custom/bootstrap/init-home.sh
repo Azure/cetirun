@@ -16,7 +16,7 @@ agent_check_requirements() {
     init_error "HomePermissionsInvalid"
     return 1
   }
-  if [ ! -f "$TARGET_HOME/.cetirun-home-seeded" ] &&
+  if [ -z "${CETIRUN_CONTEXT_ROOT:-}" ] && [ ! -f "$TARGET_HOME/.cetirun-home-seeded" ] &&
     { [ -L "$SOURCE_HOME/.agents" ] ||
       { [ -e "$SOURCE_HOME/.agents" ] && [ ! -d "$SOURCE_HOME/.agents" ]; }; }; then
     init_error "ImageAgentsPathInvalid"
@@ -34,9 +34,10 @@ agent_check_requirements() {
 }
 
 agent_prepare_home() {
-  # The whole approved view will shadow this mountpoint in the main container.
-  # Refuse a symlink/file; never repair it by removing image or user content.
-  home_ensure_dir .agents
+  # Only the default layout needs a mountpoint in HOME.
+  if [ -z "${CETIRUN_CONTEXT_ROOT:-}" ]; then
+    home_ensure_dir .agents
+  fi
 }
 
 agent_apply_config() { :; }

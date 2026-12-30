@@ -28,11 +28,12 @@ type Descriptor struct {
 }
 
 type Request struct {
-	Type     string `json:"type"`
-	Image    string `json:"image,omitempty"`
-	Username string `json:"username,omitempty"`
-	Port     *int32 `json:"port,omitempty"`
-	WebUI    bool   `json:"webUI,omitempty"`
+	Type             string `json:"type"`
+	Image            string `json:"image,omitempty"`
+	Username         string `json:"username,omitempty"`
+	Port             *int32 `json:"port,omitempty"`
+	WebUI            bool   `json:"webUI,omitempty"`
+	ContextMountPath string `json:"contextMountPath,omitempty"`
 }
 
 type Profile struct {
@@ -44,12 +45,13 @@ type Profile struct {
 }
 
 type ResolvedAgent struct {
-	Type     string `json:"type"`
-	Image    string `json:"image"`
-	Username string `json:"username"`
-	HomeDir  string `json:"home"`
-	Port     *int32 `json:"port,omitempty"`
-	WebUI    bool   `json:"webUI,omitempty"`
+	Type             string `json:"type"`
+	Image            string `json:"image"`
+	Username         string `json:"username"`
+	HomeDir          string `json:"home"`
+	Port             *int32 `json:"port,omitempty"`
+	WebUI            bool   `json:"webUI,omitempty"`
+	ContextMountPath string `json:"contextMountPath,omitempty"`
 }
 
 // Bindings contains only non-sensitive, platform-selected inputs. ConfigTemplate

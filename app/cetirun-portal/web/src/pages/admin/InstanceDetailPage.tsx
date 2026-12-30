@@ -36,6 +36,7 @@ import { EventsTab } from "../../components/EventsTab";
 import { StatusTab } from "../../components/StatusTab";
 import { GovernanceNotice } from "../../components/GovernanceNotice";
 import { ChartUnavailableNotice } from "../../components/ChartUnavailableNotice";
+import { ContextMountPathField, validContextMountPath } from "../../components/ContextMountPathField";
 import { useFeatures } from "../../hooks/useFeatures";
 import { AgentPhase } from "../../components/Lifecycle";
 import { BudgetReachedLabel, BudgetSummary } from "../../components/UsageBlock";
@@ -47,6 +48,7 @@ interface Draft {
   image: string;
   port: string;
   webUI: boolean;
+  contextMountPath: string;
   model: string;
 }
 
@@ -56,6 +58,7 @@ function fromDetail(detail: AdminInstanceDetail): Draft {
     image: detail.agent.image || "",
     port: detail.agent.port?.toString() || "",
     webUI: detail.agent.webUI || false,
+    contextMountPath: detail.agent.contextMountPath ?? "",
     model: detail.model || "",
   };
 }
@@ -98,6 +101,7 @@ function ConfigSummary({ detail }: { detail: AdminInstanceDetail }) {
     ["Agent identity reason", detail.agentIdentity?.reason || "—"],
     ["Registry authentication", detail.registryAuthConfigured ? "Configured" : "Not configured"],
   ];
+  if (detail.agent.type === "custom") entries.push(["Context mount path", detail.agent.contextMountPath ?? "~/.agents"]);
   return <dl className="portal-facts">
     {entries.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
   </dl>;
@@ -263,6 +267,7 @@ export function InstanceDetailPage({ instanceName }: { instanceName?: string } =
       image: draft.image !== previous.image ? draft.image : latest.image,
       port: draft.port !== previous.port ? draft.port : latest.port,
       webUI: draft.webUI !== previous.webUI ? draft.webUI : latest.webUI,
+      contextMountPath: draft.contextMountPath !== previous.contextMountPath ? draft.contextMountPath : latest.contextMountPath,
       model: draft.model !== previous.model ? draft.model : latest.model,
     };
     setDraft(merged);
@@ -293,6 +298,7 @@ export function InstanceDetailPage({ instanceName }: { instanceName?: string } =
     if (draft.image !== (baseline.agent.image || "")) agent.image = draft.image.trim() || null;
     if (custom && port !== (baseline.agent.port ?? null)) agent.port = port;
     if (custom && draft.webUI !== Boolean(baseline.agent.webUI)) agent.webUI = draft.webUI;
+    if (custom && draft.contextMountPath !== (baseline.agent.contextMountPath ?? "")) agent.contextMountPath = draft.contextMountPath || null;
     if (Object.keys(agent).length) request.agent = agent;
     if (Object.keys(request).length === 2) { cancelEditing(); return; }
     setValidationError(null);
@@ -360,6 +366,8 @@ export function InstanceDetailPage({ instanceName }: { instanceName?: string } =
             <Field label="Agent image" hint="A pinned image cannot be cleared."><Input value={draft.image} disabled={!editableType || deletionInProgress || editBusy} onChange={(_, data) => setDraft({ ...draft, image: data.value })} maxLength={2048} /></Field>
             {custom ? <Field label={draft.webUI ? "Web UI port" : "HTTP port"} required={draft.webUI}><Input type="number" min={1} max={65535} value={draft.port} disabled={!editableType || deletionInProgress || editBusy} onChange={(_, data) => setDraft({ ...draft, port: data.value })} /></Field> : <Text size={200}>HTTP port: {draft.port || "Platform default"} (managed by the platform runtime).</Text>}
             {custom && <Checkbox label="Serve Web UI" checked={draft.webUI} disabled={!editableType || deletionInProgress || editBusy} onChange={(_, data) => setDraft({ ...draft, webUI: data.checked === true })} />}
+            {custom && <ContextMountPathField value={draft.contextMountPath} disabled={!editableType || deletionInProgress || editBusy}
+              onChange={(contextMountPath) => setDraft({ ...draft, contextMountPath })} />}
             <Field label="Model override" hint="Leave blank to use the platform default."><Input value={draft.model} disabled={!editableType || deletionInProgress || editBusy} onChange={(_, data) => setDraft({ ...draft, model: data.value })} /></Field>
             <Text size={200}>Agent type, username, owner, Team, Sandbox and registry credentials are read-only.</Text>
             {validationError && <span className="portal-error-text">{validationError}</span>}
@@ -370,7 +378,14 @@ export function InstanceDetailPage({ instanceName }: { instanceName?: string } =
         </DialogContent>
         <DialogActions>
           <Button appearance="secondary" onClick={cancelEditing} disabled={editBusy}>Cancel</Button>
-          {conflict ? <Button appearance="primary" onClick={() => void reloadAfterConflict()} disabled={detailQuery.isFetching}>Reload and review</Button> : <Button appearance="primary" onClick={save} disabled={!dirty || updateMutation.isPending || deletionInProgress}>{updateMutation.isPending ? "Saving..." : "Save"}</Button>}
+          {conflict ? (
+            <Button appearance="primary" onClick={() => void reloadAfterConflict()} disabled={detailQuery.isFetching}>Reload and review</Button>
+          ) : (
+            <Button appearance="primary" onClick={save}
+              disabled={!dirty || updateMutation.isPending || deletionInProgress || !validContextMountPath(draft?.contextMountPath ?? "")}>
+              {updateMutation.isPending ? "Saving..." : "Save"}
+            </Button>
+          )}
         </DialogActions>
       </DialogBody></DialogSurface>
     </Dialog>

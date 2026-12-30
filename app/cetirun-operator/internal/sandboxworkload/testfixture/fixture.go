@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -34,6 +35,10 @@ type Fixture struct {
 }
 
 func New(agentType string) Fixture {
+	return NewForTeam(agentType, "team-uid")
+}
+
+func NewForTeam(agentType string, teamUID types.UID) Fixture {
 	resources := api.SandboxContainerResources{
 		Requests: ResourceList("1", "1Gi", "1Gi"), Limits: ResourceList("2", "2Gi", "2Gi"),
 	}
@@ -64,7 +69,7 @@ func New(agentType string) Fixture {
 		policy.Spec.Harnesses.Allowed = append(policy.Spec.Harnesses.Allowed, api.AgentTypeCustom)
 	}
 	team := &api.Team{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-example", UID: "team-uid", ResourceVersion: "1", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "team-example", UID: teamUID, ResourceVersion: "1", Generation: 1},
 		Spec:       api.TeamSpec{SandboxRefs: []string{box.Name}, DefaultSandboxRef: box.Name, AgentPolicyRef: policy.Name},
 	}
 	agent := &api.Agent{

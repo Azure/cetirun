@@ -55,7 +55,8 @@ func PrepareSandboxChartWithHarness(chrt *chart.Chart, platform, user map[string
 		return nil, err
 	}
 	var request AgentRequest
-	if err := decodeObject(platform["agentRequest"], &request); err != nil || request.Type != input.AgentType {
+	if err := decodeObject(platform["agentRequest"], &request); err != nil || request.Type != input.AgentType ||
+		(input.CustomAgent != nil && request.ContextMountPath != input.CustomAgent.ContextMountPath) {
 		return nil, fmt.Errorf("native request does not match the Sandbox bundle")
 	}
 	if request.TailscaleEnabled || present(object(platform["secrets"])["tailscaleAuthKey"]) {

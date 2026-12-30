@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 
+	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
+	customharness "github.com/Azure/CetiRun/app/cetirun-operator/internal/agents/custom"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/egresscapture"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/ingressmtls"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/runtimebindings"
@@ -38,18 +40,19 @@ type LoopbackProbe struct {
 // CustomAgent is a Harness-validated contribution, not an arbitrary Pod spec.
 // Command and arguments remain owned by the approved image.
 type CustomAgent struct {
-	RunAsUser   *int64              `json:"runAsUser,omitempty"`
-	RunAsGroup  *int64              `json:"runAsGroup,omitempty"`
-	Image       string              `json:"image"`
-	Username    string              `json:"username"`
-	Home        string              `json:"home"`
-	Port        *int32              `json:"port,omitempty"`
-	WebUI       bool                `json:"webUI,omitempty"`
-	WebBasePath string              `json:"webBasePath,omitempty"`
-	WebInstance string              `json:"webInstance,omitempty"`
-	Environment []CustomEnvironment `json:"environment,omitempty"`
-	Ports       []CustomPort        `json:"ports,omitempty"`
-	HTTP        *CustomHTTP         `json:"http,omitempty"`
+	RunAsUser        *int64              `json:"runAsUser,omitempty"`
+	RunAsGroup       *int64              `json:"runAsGroup,omitempty"`
+	Image            string              `json:"image"`
+	Username         string              `json:"username"`
+	Home             string              `json:"home"`
+	ContextMountPath string              `json:"contextMountPath,omitempty"`
+	Port             *int32              `json:"port,omitempty"`
+	WebUI            bool                `json:"webUI,omitempty"`
+	WebBasePath      string              `json:"webBasePath,omitempty"`
+	WebInstance      string              `json:"webInstance,omitempty"`
+	Environment      []CustomEnvironment `json:"environment,omitempty"`
+	Ports            []CustomPort        `json:"ports,omitempty"`
+	HTTP             *CustomHTTP         `json:"http,omitempty"`
 }
 
 type CustomEnvironment struct {
@@ -91,6 +94,9 @@ func validateCustomAgent(input Input) error {
 	}
 	if (custom.HTTP == nil) != (custom.Port == nil) {
 		return fmt.Errorf("Custom HTTP bindings must match the configured port mode")
+	}
+	if custom.ContextMountPath != "" && !api.ValidContextMountPath(custom.ContextMountPath) {
+		return fmt.Errorf("invalid Custom context mount path")
 	}
 	if input.GatewayKey == nil || input.GatewayAPIBase == "" || input.Context == nil ||
 		input.Context.Name == "" || input.Context.UID == "" ||
@@ -220,7 +226,7 @@ func (b *Bundle) validateCustomReconciledTemplate(spec *corev1.PodSpec, memoryEn
 	mainMounts := []corev1.VolumeMount{
 		{Name: "data", MountPath: custom.Home}, {Name: "tmp", MountPath: "/tmp"},
 		{Name: "config", MountPath: "/etc/cetirun", ReadOnly: true},
-		{Name: "context-view", MountPath: custom.Home + "/.agents", SubPath: "current", ReadOnly: true},
+		runtimebindings.ContextMount(custom.Home, custom.ContextMountPath),
 	}
 	if b.input.LoopbackProbe != nil {
 		mainMounts = append(mainMounts, corev1.VolumeMount{Name: "loopback-probe", MountPath: "/cetirun-probe", ReadOnly: true})
@@ -247,8 +253,21 @@ func (b *Bundle) validateCustomReconciledTemplate(spec *corev1.PodSpec, memoryEn
 		{Name: "SOURCE_HOME", Value: custom.Home}, {Name: "TARGET_HOME", Value: "/home-data"},
 		{Name: "CETIRUN_INIT_IMAGE", Value: custom.Image}, {Name: "CETIRUN_INIT_COMMON", Value: "/etc/cetirun/init-home-common.sh"},
 		{Name: "CETIRUN_CONTEXT_DIR", Value: "/etc/cetirun-context"},
-		{Name: "CETIRUN_CONTEXT_VIEW", Value: "/etc/cetirun-context-view"},
 	}
+	var roots, expectedRoot []corev1.EnvVar
+	for _, env := range main.Env {
+		if env.Name == customharness.ContextRootEnvironment {
+			roots = append(roots, env)
+		}
+	}
+	if custom.ContextMountPath != "" {
+		expectedRoot = []corev1.EnvVar{{Name: customharness.ContextRootEnvironment, Value: custom.ContextMountPath}}
+		initEnv = append(initEnv, expectedRoot...)
+	}
+	if !slices.Equal(roots, expectedRoot) {
+		return fmt.Errorf("Custom context environment differs from its mount")
+	}
+	initEnv = append(initEnv, corev1.EnvVar{Name: "CETIRUN_CONTEXT_VIEW", Value: "/etc/cetirun-context-view"})
 	if b.input.SkillsMode != SkillsModeEmpty {
 		skills := corev1.VolumeMount{Name: "shared-skills", MountPath: SkillMarketplaceMountPath, ReadOnly: true}
 		initEnv = append(initEnv, corev1.EnvVar{Name: "CETIRUN_SHARED_SKILLS_DIR", Value: SkillMarketplaceMountPath})

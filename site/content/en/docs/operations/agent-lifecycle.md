@@ -88,8 +88,9 @@ status codes:
 - `202` for an accepted deletion.
 
 Together with those version fields, `PATCH` accepts only `displayName`,
-`model`, and the nested `agent.image`, `agent.port`, and `agent.webUI` fields.
-`agent.port` and `agent.webUI` are accepted only for Custom Agents. If a
+`model`, and the nested `agent.image`, `agent.port`, `agent.webUI`, and
+[`agent.contextMountPath`](../reference/agent-harness.md#custom-context-directory) fields.
+Only Custom Agents accept the port, Web UI, and context fields. If a
 request sends one of these fields for a built-in Agent, the API returns `400`.
 This also applies to a request that tries to clear the field. Logs of
 administrative mutations record the actor, the target, the names of changed

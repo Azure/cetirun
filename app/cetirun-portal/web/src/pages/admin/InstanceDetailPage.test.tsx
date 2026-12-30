@@ -124,6 +124,7 @@ describe("InstanceDetailPage", () => {
     expect(dialog.queryByRole("spinbutton")).not.toBeInTheDocument();
     expect(dialog.getByText("HTTP port: 8080 (managed by the platform runtime).")).toBeInTheDocument();
     expect(dialog.queryByRole("checkbox", { name: "Serve Web UI" })).not.toBeInTheDocument();
+    expect(dialog.queryByLabelText(/Context mount path/)).not.toBeInTheDocument();
     const displayName = dialog.getByRole("textbox", { name: "Display name" });
     await user.clear(displayName);
     await user.type(displayName, "Renamed");
@@ -232,14 +233,16 @@ describe("InstanceDetailPage", () => {
     const displayName = screen.getByRole("textbox", { name: "Display name" });
     await user.clear(displayName);
     await user.type(displayName, "Renamed");
+    await user.type(screen.getByLabelText(/Context mount path/), "/opt/cetirun-context");
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/This Agent changed since/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Reload and review" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Display name" })).toHaveValue("Renamed"));
     expect(screen.getByRole("spinbutton", { name: "Web UI port" })).toHaveValue(9090);
+    expect(screen.getByLabelText(/Context mount path/)).toHaveValue("/opt/cetirun-context");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(adminInstances.updateAdminInstance).toHaveBeenLastCalledWith("example", {
-      uid: "agent-uid", resourceVersion: "8", displayName: "Renamed",
+      uid: "agent-uid", resourceVersion: "8", displayName: "Renamed", agent: { contextMountPath: "/opt/cetirun-context" },
     }));
   });
 

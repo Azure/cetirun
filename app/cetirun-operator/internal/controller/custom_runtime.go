@@ -12,7 +12,6 @@ import (
 	"time"
 
 	api "github.com/Azure/CetiRun/app/cetirun-operator/api/v1alpha1"
-	"github.com/Azure/CetiRun/app/cetirun-operator/internal/agents"
 	"github.com/Azure/CetiRun/app/cetirun-operator/internal/runtimebindings"
 	"github.com/Azure/CetiRun/app/internal/chataccess"
 	"github.com/Azure/CetiRun/app/internal/registryauth"
@@ -177,11 +176,7 @@ func (r *AgentReconciler) reconcileCustom(ctx context.Context, instance *api.Age
 		return r.customWaiting(ctx, instance, "CustomBindingsPending", "Platform binding resolution is not ready")
 	}
 	bindings.RestartRequestID = instance.Spec.RestartRequestID
-	request := agents.Request{Type: "custom", Image: *instance.Spec.Agent.Image, Port: instance.Spec.Agent.Port, WebUI: instance.Spec.Agent.WebUI}
-	if instance.Spec.Agent.Username != nil {
-		request.Username = *instance.Spec.Agent.Username
-	}
-	resolved, err := agents.ResolveCustom(request)
+	resolved, err := resolveCustomAgent(instance.Spec.Agent)
 	if err != nil {
 		return r.rejectCustomConfig(ctx, instance, err)
 	}

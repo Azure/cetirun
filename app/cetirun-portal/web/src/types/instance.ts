@@ -17,6 +17,7 @@ export interface AgentConfig {
   username?: string;
   port?: number;
   webUI?: boolean;
+  contextMountPath?: string;
   registrySecretRef?: { name: string };
 }
 
@@ -204,6 +205,7 @@ export interface UpdateInstanceRequest extends InstanceVersion {
     username?: string;
     port?: number | null;
     webUI?: boolean | null;
+    contextMountPath?: string | null;
   };
   displayName?: string;
   team?: string;

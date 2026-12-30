@@ -252,6 +252,9 @@ func prepareRuntimeChart(chrt *chart.Chart, input map[string]any, validateRender
 	if request.PullSecretName != "" && chrt.Metadata.Annotations["cetirun.microsoft.com/registry-credentials"] != "v1" {
 		return nil, fmt.Errorf("the selected chart does not support managed registry credentials; upgrade the pinned chart first")
 	}
+	if request.ContextMountPath != "" && !SupportsCustomContextMount(chrt) {
+		return nil, fmt.Errorf("Agent chart %s %w; upgrade the pinned chart first", chrt.Metadata.Version, ErrCustomContextMountUnsupported)
+	}
 	if harness == nil {
 		harness, err = builtin.NewRegistry().Lookup(request.Type)
 		if err != nil {

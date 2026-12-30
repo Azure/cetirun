@@ -48,6 +48,7 @@ import { AIGatewayBlock } from "./AIGatewayBlock";
 import { BudgetReachedLabel, UsageBlock } from "./UsageBlock";
 import { UsageHistory } from "./UsageHistory";
 import { TeamSkillsBlock } from "./TeamSkillsBlock";
+import { ContextMountPathField, validContextMountPath } from "./ContextMountPathField";
 import { RestartAgentButton } from "./RestartAgentButton";
 import { SuspendAgentButton } from "./SuspendAgentButton";
 
@@ -79,6 +80,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
   const [editImage, setEditImage] = useState("");
   const [editPort, setEditPort] = useState("");
   const [editWebUI, setEditWebUI] = useState(false);
+  const [editContextMountPath, setEditContextMountPath] = useState("");
   const [editValidationError, setEditValidationError] = useState("");
   const gatewayRouted = !!instance.aiGateway?.routed;
   // The deployment configures CetiAdmin; admission refuses the Portal's edits and deletion of it.
@@ -135,6 +137,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
     setEditImage(instance.agent.image ?? "");
     setEditPort(instance.agent.port?.toString() ?? "");
     setEditWebUI(instance.agent.webUI ?? false);
+    setEditContextMountPath(instance.agent.contextMountPath ?? "");
     setEditValidationError("");
     setEditDisplayName(instance.displayName);
     setEditTeam(instance.team);
@@ -175,6 +178,9 @@ export function OverviewSection({ instance }: { instance: Instance }) {
     setEditValidationError("");
     if (port !== (original.agent.port ?? null)) agent.port = port;
     if (!nativeIntegrations && editWebUI !== (original.agent.webUI ?? false)) agent.webUI = editWebUI;
+    if (!nativeIntegrations && editContextMountPath !== (original.agent.contextMountPath ?? "")) {
+      agent.contextMountPath = editContextMountPath || null;
+    }
     if (image !== (original.agent.image ?? "")) agent.image = image;
     if (Object.keys(agent).length) req.agent = agent;
     if (editDisplayName.trim() !== original.displayName) req.displayName = editDisplayName.trim();
@@ -282,6 +288,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
                 <span>Type: {agentTypeLabel(instance.agent.type)}</span>
                 <span>Image: {instance.agent.image ?? "Platform default (not yet pinned)"}</span>
                 <span>Username: {instance.agent.username ?? "vibe"}</span>
+                {!nativeIntegrations && <span>Context mount path: {instance.agent.contextMountPath ?? "~/.agents"}</span>}
                 <span>{portLabel}: {portValue}</span>
               </div>
 
@@ -371,6 +378,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
                     {customImages?.map((approved) => <option key={approved} value={approved} />)}
                   </datalist>}
                 </Field>
+                {!nativeIntegrations && <ContextMountPathField value={editContextMountPath} onChange={setEditContextMountPath} />}
                 {!nativeIntegrations && <Switch checked={editWebUI} label="Serve Web UI" onChange={(_, data) => setEditWebUI(data.checked)} />}
                 <Field label={editWebUI ? "Web UI Port" : "HTTP Port (optional)"} required={editWebUI} hint={portHint}>
                   <Input type="number" min={1} max={65535} step={1} value={editPort} onChange={(_, data) => setEditPort(data.value)} />
@@ -404,7 +412,7 @@ export function OverviewSection({ instance }: { instance: Instance }) {
             </DialogContent>
             <DialogActions>
               <Button appearance="secondary" onClick={() => setEditOpen(false)} disabled={updateMutation.isPending}>Cancel</Button>
-              <Button appearance="primary" disabled={updateMutation.isPending} onClick={handleEditSave}>
+              <Button appearance="primary" disabled={updateMutation.isPending || !validContextMountPath(editContextMountPath)} onClick={handleEditSave}>
                 {updateMutation.isPending ? "Saving..." : "Save"}
               </Button>
             </DialogActions>

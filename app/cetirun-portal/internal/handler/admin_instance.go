@@ -22,11 +22,12 @@ type AdminInstanceHandler struct {
 
 // AdminAgentConfig is an explicit allowlist, independent of future CRD fields.
 type AdminAgentConfig struct {
-	Type     cetirunv1alpha1.AgentType `json:"type"`
-	Image    *string                   `json:"image,omitempty"`
-	Username *string                   `json:"username,omitempty"`
-	Port     *int32                    `json:"port,omitempty"`
-	WebUI    bool                      `json:"webUI"`
+	Type             cetirunv1alpha1.AgentType `json:"type"`
+	Image            *string                   `json:"image,omitempty"`
+	Username         *string                   `json:"username,omitempty"`
+	Port             *int32                    `json:"port,omitempty"`
+	WebUI            bool                      `json:"webUI"`
+	ContextMountPath string                    `json:"contextMountPath,omitempty"`
 }
 
 // AdminInstanceSummary is the row shape for the admin instances list.
@@ -82,12 +83,13 @@ func adminInstanceSummary(ins *cetirunv1alpha1.Agent) AdminInstanceSummary {
 		DisplayName: ins.Annotations[kube.AnnotationAgentDisplayName],
 		Email:       ins.Spec.User.Email,
 		Team:        instanceTeam(ins),
-		Agent:       AdminAgentConfig{Type: agent.Type, Image: agent.Image, Username: agent.Username, Port: agent.Port, WebUI: agent.WebUI},
-		UID:         string(ins.UID),
-		Phase:       phase,
-		Ready:       ready,
-		Governance:  governanceStatus(ins),
-		CreatedAt:   ins.CreationTimestamp.UTC().Format("2006-01-02T15:04:05Z"),
+		Agent: AdminAgentConfig{Type: agent.Type, Image: agent.Image, Username: agent.Username,
+			Port: agent.Port, WebUI: agent.WebUI, ContextMountPath: agent.ContextMountPath},
+		UID:        string(ins.UID),
+		Phase:      phase,
+		Ready:      ready,
+		Governance: governanceStatus(ins),
+		CreatedAt:  ins.CreationTimestamp.UTC().Format("2006-01-02T15:04:05Z"),
 
 		AIGatewayBudget: aiGatewayBudget(ins),
 		CetiAdmin:       kube.IsCetiAdmin(ins),

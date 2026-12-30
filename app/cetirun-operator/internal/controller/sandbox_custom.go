@@ -66,11 +66,7 @@ func (r *AgentReconciler) configureCustomSandboxInput(ctx context.Context, attem
 	if !attempt.reconciled || !r.customGatewaySelected(agent) || agent.Spec.Agent.Image == nil {
 		return fmt.Errorf("Custom Sandbox execution requires an explicitly Gateway-qualified image and common execution")
 	}
-	request := agents.Request{Type: "custom", Image: *agent.Spec.Agent.Image, Port: agent.Spec.Agent.Port, WebUI: agent.Spec.Agent.WebUI}
-	if agent.Spec.Agent.Username != nil {
-		request.Username = *agent.Spec.Agent.Username
-	}
-	resolved, err := agents.ResolveCustom(request)
+	resolved, err := resolveCustomAgent(agent.Spec.Agent)
 	if err != nil {
 		return err
 	}
@@ -87,7 +83,8 @@ func (r *AgentReconciler) configureCustomSandboxInput(ctx context.Context, attem
 	}
 	custom := &w.CustomAgent{
 		Image: resolved.Image, Username: resolved.Username, Home: resolved.HomeDir, Port: resolved.Port, WebUI: resolved.WebUI,
-		WebBasePath: "/ui/" + agent.Name + "/", WebInstance: string(agent.UID),
+		ContextMountPath: resolved.ContextMountPath,
+		WebBasePath:      "/ui/" + agent.Name + "/", WebInstance: string(agent.UID),
 	}
 	if len(attempt.resolution.AgentPolicy.Network.BlockedFQDNs) != 0 {
 		provider, ok := r.CustomBindings.(interface {

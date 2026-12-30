@@ -93,7 +93,7 @@ type SkillStorageSpec struct {
 	StorageSize string `json:"storageSize,omitempty"`
 
 	// MountPath selects the read-only shared Skills mount for native Agents.
-	// Custom Agents compose shared Skills into "$HOME/.agents/skills".
+	// Custom Agents use the skills directory of their managed context.
 	// +optional
 	MountPath string `json:"mountPath,omitempty"`
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -277,6 +278,30 @@ func TestCustomReconcileCreatesHomeInOneChartCall(t *testing.T) {
 	}
 	if err := c.Get(ctx, homeKey, home); err != nil || !reflect.DeepEqual(home, originalHome) {
 		t.Fatalf("image upgrade changed the existing HOME: %v", err)
+	}
+
+	// Moving only the context needs a new Pod and must retain the same HOME.
+	cr.Spec.Agent.ContextMountPath = "/opt/example/context"
+	cr.Generation++
+	if err := c.Update(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(false)
+	if hc.installCalls != 2 {
+		t.Fatal("changed the mount before the previous HOME consumer exited")
+	}
+	if err := c.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(false)
+	moved := renderWorkload()
+	if hc.installCalls != 3 || !slices.ContainsFunc(moved.Spec.Template.Spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+		return m.ReadOnly && m.MountPath == cr.Spec.Agent.ContextMountPath
+	}) || !reflect.DeepEqual(moved.Spec.VolumeClaimTemplates, originalClaims) {
+		t.Fatal("context move did not reuse the HOME claim template")
+	}
+	if err := c.Get(ctx, homeKey, home); err != nil || !reflect.DeepEqual(home, originalHome) {
+		t.Fatalf("context move changed the existing HOME: %v", err)
 	}
 }
 
