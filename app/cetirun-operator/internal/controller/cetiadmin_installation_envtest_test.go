@@ -287,6 +287,9 @@ func TestCetiAdminInstallationAPIServer(t *testing.T) {
 		if len(secrets.Items) != 1 || string(secrets.Items[0].Data["fixture"]) != payload {
 			t.Fatal("test did not exercise the documented namespace Secret-list disclosure")
 		}
+		if err := registryauth.CheckIsolation(h.ctx, h.operator, h.installer.Runtime.registryNamespace(), namespace.Name, "default", "registry-source-example"); err != nil {
+			t.Fatal("CetiAdmin access blocked the registry credentials of a standard Agent:", err)
+		}
 		for _, caller := range []client.Client{machine, h.admission} {
 			if err := caller.Get(h.ctx, client.ObjectKey{Name: "controller-credentials", Namespace: h.source.Namespace}, &corev1.Secret{}); !apierrors.IsForbidden(err) {
 				t.Fatalf("runtime access disclosed a non-Agent platform Secret: %v", err)
@@ -768,6 +771,14 @@ func TestCetiAdminInstallationAPIServer(t *testing.T) {
 					namespace.OwnerReferences = []metav1.OwnerReference{sandboxworkload.AgentOwner(agent.Name, agent.UID)}
 					if err := h.admin.Update(h.ctx, namespace); err != nil {
 						t.Fatal(err)
+					}
+				}
+				// The old standard Agent binding still exists until the Operator
+				// reconciles the new Team or namespace protection.
+				if kind != api.AgentTypeCustom {
+					err := registryauth.CheckIsolation(h.ctx, h.operator, h.installer.Runtime.registryNamespace(), namespace.Name, "default", "registry-source-example")
+					if !errors.Is(err, registryauth.ErrIsolation) {
+						t.Fatalf("accepted stale CetiAdmin access to a protected Agent: %v", err)
 					}
 				}
 				h.runtimeAccess(t, agent.Name)
