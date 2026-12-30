@@ -83,6 +83,9 @@ type fakeAIGateway struct {
 	teams             map[string]bool
 	users             map[string]bool
 	members           map[string]bool
+	teamErr           error
+	userErr           error
+	memberErr         error
 	models            map[string]aigateway.ModelRequest
 	added             []string
 	deletedModels     []string
@@ -253,16 +256,25 @@ func (f *fakeAIGateway) DeleteKeyByAlias(_ context.Context, alias string) error 
 }
 
 func (f *fakeAIGateway) EnsureTeam(_ context.Context, teamID, _ string, _ map[string]string) error {
+	if f.teamErr != nil {
+		return f.teamErr
+	}
 	f.teams[teamID] = true
 	return nil
 }
 
 func (f *fakeAIGateway) EnsureUser(_ context.Context, userID string, _ map[string]string) error {
+	if f.userErr != nil {
+		return f.userErr
+	}
 	f.users[userID] = true
 	return nil
 }
 
 func (f *fakeAIGateway) EnsureTeamMember(_ context.Context, teamID, userID string) error {
+	if f.memberErr != nil {
+		return f.memberErr
+	}
 	if !f.teams[teamID] {
 		return &aigateway.APIError{StatusCode: 400, Message: "team does not exist"}
 	}
