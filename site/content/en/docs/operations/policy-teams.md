@@ -383,11 +383,12 @@ write it decides what Agents can reach.
 kubectl create configmap sandbox-platform -n cetirun-system --from-file=platform.json
 ```
 
-To update `platform.json`, change the `revision` fields of the entries that you
-edit. Update the existing ConfigMap to keep its UID. The operator restarts each
-affected Agent at its next check, which can take about 15 minutes.
+New Sandbox Agents use the [common executor](../concepts/glossary.md#common-executor),
+even with `"profile": "native-single-start"`. These Agents support restart,
+suspension, and resume. The common executor restarts each affected Agent at its
+next check, which can take about 15 minutes.
 
-| Change | Running Sandbox Agents that restart |
+| Change | Running Agents that the common executor restarts |
 | --- | --- |
 | Add a named pool without changing existing entries or classes | None |
 | Change only the labels or annotations of the ConfigMap | None |
@@ -395,19 +396,32 @@ affected Agent at its next check, which can take about 15 minutes.
 | Edit a default entry in `registrations` or `platforms` | Agents that use the default registration for that type |
 | Change a RuntimeClass, including its labels | Agents whose pool or default registration selects that RuntimeClass |
 | Change a StorageClass, including its labels | Agents whose pool or default registration allows that class for HOME, even if their HOME uses a different class |
-| Delete and recreate the ConfigMap | All Sandbox Agents, because the ConfigMap gets a new UID |
+| Delete and recreate the ConfigMap | All Agents that use the common executor, because the ConfigMap gets a new UID |
 
 A default registration without `allowedHomeStorageClasses` allows every
 registered StorageClass. Adding a StorageClass for a new pool also restarts
 Agents that use this default registration.
 
 When you upgrade from an operator that used one revision for the entire
-ConfigMap, each running Sandbox Agent restarts once.
+ConfigMap, the common executor restarts its running Agents once.
+
+Agents with a [single-start lifetime](../concepts/glossary.md#single-start-lifetime)
+keep the revision of the entire platform inventory. If the inputs stay the
+same, the operator upgrade keeps these Agents running.
+
+> **Warning:** A change to the ConfigMap or any registered RuntimeClass or
+> StorageClass stops Agents with a single-start lifetime. This includes a
+> change to a label. These Agents cannot restart, suspend, or migrate.
+> Before the change, [make a backup of Agent HOME](backup-restore.md#make-a-backup-of-agent-home)
+> and plan to recreate these Agents.
 
 The operator validates the entire registration. If it cannot use the new
-configuration, it stops all Sandbox Agents. If configuration coordination is
-enabled, suspend the affected Agents before the change. Refer to the operator
-README's
+configuration, it stops all Sandbox Agents.
+
+To update `platform.json`, change the `revision` fields of the entries that
+you edit. Update the existing ConfigMap to keep its UID. If configuration
+coordination is enabled, suspend the affected Agents that use the common
+executor before the change. Refer to the operator README's
 [coordinated configuration updates](/app/cetirun-operator/README.md#coordinated-configuration-updates).
 
 ```bash
@@ -418,12 +432,6 @@ kubectl create configmap sandbox-platform -n cetirun-system --from-file=platform
 When the ConfigMap changes, the operator immediately checks the Agent Policies
 and the Sandboxes again. While the operator cannot use the registration, it
 checks them again about every 30 seconds.
-
-`"profile": "native-single-start"` is the name of the registration profile of
-Sandbox execution in this release. Agents of this profile restart, suspend,
-and resume normally. The profile is different from the *single-start
-lifetime* of the Sandbox Agents that an earlier version of Sandbox execution
-started. These Agents reject restart, suspension, and migration.
 
 ### Capabilities of the registration
 

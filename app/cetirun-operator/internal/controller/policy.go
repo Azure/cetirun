@@ -549,7 +549,11 @@ func (r *AgentReconciler) desiredSandboxPolicyRevision(ctx context.Context, agen
 	}
 	selected := resources.Sandboxes[agent.Spec.SandboxRef]
 	selectedSpec := sandbox.DefaultSandbox(selected.Spec)
-	registry := snapshot.Registry()
+	common, err := r.usesReconciledSandbox(ctx, agent)
+	if err != nil {
+		return "", policyDependency("read Sandbox lifetime: %w", err)
+	}
+	registry := r.SandboxPreparation.executionRegistry(snapshot, common)
 	lookup := registry.Lookup(selectedSpec.Type, selectedSpec.Pool)
 	if !lookup.Found || lookup.TypeMismatch {
 		if selectedSpec.Pool != "" {
@@ -597,10 +601,6 @@ func (r *AgentReconciler) desiredSandboxPolicyRevision(ctx context.Context, agen
 	}
 	var identityPin *sandboxpolicy.IdentityPin
 	if (resolution.AgentPolicy.EntraID.Enabled || resolution.AgentPolicy.KubernetesAccess != nil) && r.SandboxPreparation.NativeExecution {
-		common, err := r.usesReconciledSandbox(ctx, agent)
-		if err != nil {
-			return "", policyDependency("read identity lifetime: %w", err)
-		}
 		attempt := &sandboxPreparationAttempt{reconciled: common, agent: agent, team: team,
 			resolution: resolution, configuration: snapshot}
 		identityPin, err = r.sandboxIdentityPin(ctx, attempt)

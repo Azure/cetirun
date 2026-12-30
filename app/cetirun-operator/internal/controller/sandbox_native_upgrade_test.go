@@ -22,6 +22,58 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+func TestNativeUpgradePreservesRunningSingleStartRevision(t *testing.T) {
+	var current SandboxConfigurationSource
+	f := newSandboxRuntimeFixtureForAgent(t, true, nil, false, "openclaw", true, false,
+		func(r *AgentReconciler, _ client.Client) {
+			current = r.SandboxPreparation.Configuration
+			r.SandboxPreparation.Configuration = SandboxConfigurationSourceFunc(func(ctx context.Context) (SandboxConfigurationSnapshot, error) {
+				snapshot, err := current.Snapshot(ctx)
+				if err != nil {
+					return SandboxConfigurationSnapshot{}, err
+				}
+				// The previous operator stamped the full snapshot digest on every registration.
+				registration := snapshot.Registrations[api.SandboxKata]
+				registration.Capabilities.Revision = snapshot.SourceRevision
+				snapshot.Registrations[api.SandboxKata] = registration
+				snapshot.SourceRevision = ""
+				return snapshot, nil
+			})
+		})
+	f.ready(t)
+	_, before := f.expectation(t)
+	workload, stages := f.workload(t), f.installer.stages
+
+	f.r.SandboxPreparation.Configuration = current
+	f.reconcileOK(t)
+	f.assertReady(t)
+	agent := f.current(t)
+	_, after := f.expectation(t)
+	updated := f.workload(t)
+	if slices.Contains(agent.Finalizers, sandbox.HoldFinalizer) ||
+		agent.Status.Policy.Enforcement.Sandbox.DesiredRevision != before.Revision ||
+		agent.Status.Sandbox.AppliedRevision != before.Revision || after.Revision != before.Revision ||
+		after.PodUID != before.PodUID || updated.UID != workload.UID ||
+		!reflect.DeepEqual(updated.Spec, workload.Spec) || f.installer.stages != stages {
+		t.Fatal("operator upgrade changed a running single-start Sandbox with unchanged platform inputs")
+	}
+
+	// Even a metadata change invalidates the full inventory pinned by this lifetime.
+	cm := &corev1.ConfigMap{}
+	if err := f.kube.Get(t.Context(), client.ObjectKey{Namespace: f.r.OperatorNamespace, Name: "sandbox-platform"}, cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Annotations = map[string]string{"example.com/revision": "changed"}
+	if err := f.kube.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcileOK(t)
+	f.assertNotReady(t)
+	if !slices.Contains(f.current(t).Finalizers, sandbox.HoldFinalizer) || ptr.Deref(f.workload(t).Spec.Replicas, -1) != 0 {
+		t.Fatal("single-start lifetime lost its original platform revision check")
+	}
+}
+
 func TestNativeUpgradePreparesExistingAgentWithPinnedPreProxyChart(t *testing.T) {
 	f := newNativeSandboxFixture(t, true)
 	if err := helmfixture.RestorePreProxyContract(f.installer.chart); err != nil {

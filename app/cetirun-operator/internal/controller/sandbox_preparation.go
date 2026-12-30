@@ -308,6 +308,24 @@ func (r *AgentReconciler) resolveSandboxExecutionInputs(ctx context.Context, req
 	return r.resolveSandboxInputs(ctx, requested, held, false)
 }
 
+func (c *SandboxPreparation) executionRegistry(snapshot SandboxConfigurationSnapshot, reconciled bool) sandbox.Registry {
+	registry := snapshot.Registry()
+	if !c.NativeExecution || reconciled || snapshot.SourceRevision == "" {
+		return registry
+	}
+	// Retained single-start lifetimes pinned the full inventory at start.
+	// Switching to per-registration revisions would stop them without a way to restart.
+	for kind, registration := range registry.Types {
+		registration.Capabilities.Revision = snapshot.SourceRevision
+		registry.Types[kind] = registration
+	}
+	for name, pool := range registry.Pools {
+		pool.Registration.Capabilities.Revision = snapshot.SourceRevision
+		registry.Pools[name] = pool
+	}
+	return registry
+}
+
 func (r *AgentReconciler) resolveSandboxInputs(ctx context.Context, requested *api.Agent, held, reconciled bool) (*sandboxPreparationAttempt, error) {
 	config := r.SandboxPreparation
 	agent, authorized, err := sandboxbinding.Read(ctx, r.APIReader, client.ObjectKeyFromObject(requested))
@@ -354,7 +372,7 @@ func (r *AgentReconciler) resolveSandboxInputs(ctx context.Context, requested *a
 		resources.AgentPolicies[name] = object
 		sources = append(sources, sandboxSource(object, api.GroupVersion.String(), "AgentPolicy"))
 	}
-	registry := snapshot.Registry()
+	registry := config.executionRegistry(snapshot, reconciled)
 	resolution, err := sandbox.Resolve(sandbox.ResolveInput{
 		NativeExecution: config.NativeExecution,
 		Agent:           agent, Team: team, Resources: resources, Registrations: registry.Types, Pools: registry.Pools, AuthorizedBinding: authorized,

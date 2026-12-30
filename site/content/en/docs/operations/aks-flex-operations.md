@@ -503,6 +503,7 @@ The Flex agent has no automatic rollback. If a host does not return, look at `jo
 ## Upgrade the platform registration
 
 > **Warning:** An invalid registration can stop Sandbox Agents.
+> Any registration change stops Agents with a [single-start lifetime](../concepts/glossary.md#single-start-lifetime).
 > Save the active ConfigMap and [make backups](backup-restore.md) first.
 
 1. Keep `platform.json` v1 and the existing Sandboxes during [the platform upgrade](upgrade.md).
@@ -510,10 +511,11 @@ The Flex agent has no automatic rollback. If a host does not return, look at `jo
    Earlier versions reject v2 and stop all Sandbox Agents until you restore v1.
 3. Test the existing Teams and Agents with v1.
 4. Preserve `registrations`, `platforms`, `runtimeClasses` and `storageClasses` when you add `pools` to v2.
-5. Check live UIDs and update changed revisions. With configuration coordination, suspend affected Agents first.
+5. Check live UIDs and update changed revisions.
+   With configuration coordination, suspend the affected Agents that use the common executor first.
 6. Update the [platform ConfigMap](policy-teams.md#the-platform-registration) before you use `Sandbox.spec.pool`.
-   Adding only a pool keeps existing Agents running.
-   If you also register a StorageClass, Agents whose default registration allows all HOME StorageClasses restart.
+   The common executor keeps existing Agents running when you add only a pool.
+   If you also register a StorageClass, it restarts Agents whose default registration allows all HOME StorageClasses.
 7. Check existing Agents and [test the new Team](aks-flex.md#8-check-the-first-agent).
 
 For an older v2 file, check Team bindings before you remove `allowedTeams`.
